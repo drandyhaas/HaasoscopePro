@@ -2976,8 +2976,8 @@ class MainWindow(TemplateBaseClass):
 
         # Calculate and display current data if we have data
         if hasattr(self, 'xydata') and len(self.math_window.math_channels) > 0:
-            # Use stabilized data (after trigger stabilizers are applied)
-            math_results = self.math_window.calculate_math_channels(self.plot_manager.stabilized_data)
+            # Use stabilized data (after trigger stabilizers are applied), before resampling as for live events
+            math_results = self.math_window.calculate_math_channels(self.plot_manager.stabilized_data_noresamp)
             self.plot_manager.update_math_channel_data(math_results)
 
     def open_dummy_server_config(self):
@@ -3031,10 +3031,10 @@ class MainWindow(TemplateBaseClass):
             # Update the plot with the historical data
             self.plot_manager.update_plots(self.xydata, self.xydatainterleaved)
 
-            # Update math channels if any
+            # Update math channels if any (on the data before resampling, as for live events)
             math_results = {}
             if self.math_window and len(self.math_window.math_channels) > 0:
-                math_results = self.math_window.calculate_math_channels(self.plot_manager.stabilized_data)
+                math_results = self.math_window.calculate_math_channels(self.plot_manager.stabilized_data_noresamp)
                 self.plot_manager.update_math_channel_data(math_results)
 
             # Update XY window if visible (after math channels calculated)

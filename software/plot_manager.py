@@ -95,8 +95,9 @@ class PlotManager(pg.QtCore.QObject):
         self.nlines = state.num_board * state.num_chan_per_board
         self.current_vline_pos = 0.0
 
-        # Stabilized data for math channel calculations (after trigger stabilizers)
+        # Stabilized data for math channel calculations (after trigger stabilizers), with and without resampling
         self.stabilized_data = [None] * self.nlines
+        self.stabilized_data_noresamp = [None] * self.nlines
 
         # Cursor manager (will be initialized after linepens are created)
         self.cursor_manager = None
