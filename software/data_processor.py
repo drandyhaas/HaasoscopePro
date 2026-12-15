@@ -505,44 +505,42 @@ class DataProcessor:
         return pulse_width_ns
 
     def _calculate_period_trig_crossings(self, x_data, y_data, channel_index):
-        """Calculate period by averaging time between same-direction trigger threshold crossings."""
-        if len(y_data) < 2:
+        """Calculate the period (in x units) as the average time between the crossings of the trigger threshold in the
+        trigger's direction. Like the trigger, a crossing counts only after the signal has been back past a hysteresis
+        band around the threshold, so noise on a slow edge doesn't add crossings."""
+        y_data = np.asarray(y_data, dtype=float)
+        x_data = np.asarray(x_data, dtype=float)
+        if len(y_data) < 2 or len(x_data) != len(y_data):
             return 0.0
 
         state = self.state
         board_idx = channel_index // state.num_chan_per_board
 
         # Get trigger threshold in y_data units (same formula as _apply_board_stabilizer)
-        hline_pos = (state.triggerlevel - 127) * state.yscale * 256
-        hline_threshold = hline_pos + state.triggerdelta[board_idx] * state.yscale * 256
+        level_step = state.yscale * 256  # one step of the trigger level, in divisions
+        hline_pos = (state.triggerlevel - 127) * level_step
+        hline_threshold = hline_pos + state.triggerdelta[board_idx] * level_step
 
-        # Find all threshold crossings
-        crossings_idx = np.where(np.diff(np.sign(y_data - hline_threshold)))[0]
-        if len(crossings_idx) < 2:
+        finite = y_data[np.isfinite(y_data)]
+        if finite.size < 2:
+            return 0.0
+        y_min, y_max = np.min(finite), np.max(finite)
+        # Hysteresis: at least the trigger's own (it arms delta steps on the other side of the level), 5% of the signal's
+        # swing, and 4 sigma of its noise (estimated from the second differences, which a smooth signal hardly has)...
+        noise = np.median(np.abs(np.diff(finite, 2))) / 0.6745 / np.sqrt(6) if finite.size > 2 else 0.0
+        hyst = max(state.triggerdelta[board_idx] * level_step, 0.05 * (y_max - y_min), 4 * noise)
+        # ... but the band has to stay well inside the signal's range, or the crossings can't be told
+        hyst = min(hyst, 0.5 * min(y_max - hline_threshold, hline_threshold - y_min))
+        if not hyst > 0:
+            return 0.0  # the signal doesn't cross the threshold
+
+        crossings = level_crossings(y_data, hline_threshold, hyst, rising=not state.fallingedge[board_idx])
+        if len(crossings) < 2:
             return 0.0
 
-        # Filter to same-direction crossings matching the trigger edge setting
-        matching_crossings = []
-        for idx in crossings_idx:
-            if idx + 1 < len(y_data):
-                is_rising = y_data[idx + 1] > y_data[idx]
-                if (not state.fallingedge[board_idx] and is_rising) or \
-                   (state.fallingedge[board_idx] and not is_rising):
-                    # Interpolate exact crossing time
-                    y1, y2 = y_data[idx], y_data[idx + 1]
-                    x1, x2 = x_data[idx], x_data[idx + 1]
-                    if abs(y2 - y1) > 1e-10:
-                        frac = (hline_threshold - y1) / (y2 - y1)
-                        matching_crossings.append(x1 + frac * (x2 - x1))
-                    else:
-                        matching_crossings.append(x1)
-
-        if len(matching_crossings) < 2:
-            return 0.0
-
-        # Average time between consecutive same-direction crossings = period in ns
-        periods = np.diff(matching_crossings)
-        return float(np.mean(periods))
+        # Average time between consecutive same-direction crossings = period
+        crossing_x = np.interp(crossings, np.arange(len(x_data)), x_data)
+        return float((crossing_x[-1] - crossing_x[0]) / (len(crossing_x) - 1))
 
     def calculate_fft(self, y_data, board_idx):
         """Calculates the FFT for a given channel's y-data."""
