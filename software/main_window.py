@@ -3661,16 +3661,12 @@ class MainWindow(TemplateBaseClass):
             s.channel_enabled[c_secondary_ch0] = False
             s.channel_enabled[c_secondary_ch1] = False
         else:
-            # When disabling interleaving, re-enable the secondary board's channels
-            # BUT: if we're still in oversampling mode (without interleaving),
-            # we should only enable ch0 (single-channel mode)
+            # When disabling interleaving, re-enable the secondary board's channels: ch0, and ch1 only if that board
+            # is in two-channel mode. (It is not while oversampling, nor just after: turning oversampling off also
+            # turns interleaving off, after dooversample is already False, and leaves the board in single-channel
+            # mode, where a ch1 would only show stale data.)
             s.channel_enabled[c_secondary_ch0] = True
-            if s.dooversample[board]:
-                # Still in oversampling mode: keep ch1 disabled (single-channel)
-                s.channel_enabled[c_secondary_ch1] = False
-            else:
-                # Not in oversampling mode: enable ch1
-                s.channel_enabled[c_secondary_ch1] = True
+            s.channel_enabled[c_secondary_ch1] = bool(s.dotwochannel[board + 1])
         self.update_channel_visibility(c_secondary_ch0)
         self.update_channel_visibility(c_secondary_ch1)
 
