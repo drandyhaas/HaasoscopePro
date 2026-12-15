@@ -231,8 +231,8 @@ class DataProcessor:
     def _calculate_downsample_offset(self, sample_triggered, board_idx):
         """Calculates the total sample offset for data alignment."""
         state = self.state
-        offset = 2 * (sample_triggered + (state.downsamplemergingcounter[
-                                              board_idx] - 1) % state.downsamplemerging * 10) // state.downsamplemerging
+        merging = state.downsamplemerging_board[board_idx]  # this board's (single- and two-channel boards can differ)
+        offset = 2 * (sample_triggered + (state.downsamplemergingcounter[board_idx] - 1) % merging * 10) // merging
         offset += 20 * state.triggershift
         if not state.dotwochannel[board_idx]:
             offset *= 2

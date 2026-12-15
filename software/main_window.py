@@ -62,6 +62,7 @@ class MainWindow(TemplateBaseClass):
         self.controller = HardwareController(usbs, self.state)
         self.processor = DataProcessor(self.state)
         self.recorder = DataRecorder(self.state)
+        self.data_error_count = [0] * len(usbs)  # consecutive events per board whose data could not be processed
 
         # 2. Setup UI from template
         self.ui = WindowTemplate()
@@ -1066,7 +1067,9 @@ class MainWindow(TemplateBaseClass):
                 s.lastrate = round(s.tinterval / elapsedtime, 2)
             s.oldnevents = s.nevents
 
-        if not just_read_data: self.update_plot_process_event(raw_data_map)
+        if not just_read_data and self.update_plot_process_event(raw_data_map) is False:
+            s.isdrawing = False  # the event was dropped (bad data), so don't draw it
+            return
 
         if profile_event_loop:
             end_time2 = time.perf_counter()
@@ -1151,10 +1154,17 @@ class MainWindow(TemplateBaseClass):
             expect_len = (self.state.expect_samples + self.state.expect_samples_extra) * 2 * 50
             if len(raw_data) < expect_len:
                 print("Not enough data length in event, not processing.")
-                return
+                return False
             try:
                 nbadA, nbadB, nbadC, nbadD, nbadS = self.processor.process_board_data(raw_data, board_idx, self.xydata)
+                self.data_error_count[board_idx] = 0
             except RuntimeError as e:
+                # Garbled data (e.g. no BEEF marker), most likely because the USB stream got out of step with the
+                # commands. Resync it and drop this event; only give up if that doesn't help.
+                self.data_error_count[board_idx] += 1
+                print(f"Data processing failed for board {board_idx}: {e}")
+                if self.data_error_count[board_idx] <= 3 and self.controller.resync(board_idx):
+                    return False
                 self.closeEvent(None)
                 title = "Data Processing Failed"
                 message = (f"Data processing failed for board {board_idx}: {e}\n\n"
@@ -3280,7 +3290,10 @@ class MainWindow(TemplateBaseClass):
 
         # 2. Reconfigure the hardware for the active board. This can reset settings.
         setupboard(self.controller.usbs[active_board], s.dopattern, is_two_channel, s.dooverrange, s.basevoltage == 200)
-        self.controller.tell_downsample(self.controller.usbs[active_board], s.downsample, active_board)
+        # Tell all boards, not just this one: whether single- and two-channel boards are mixed can change the setting
+        # the others need (see tell_downsample). And keep the user's high resolution choice.
+        highres = 1 if self.ui.actionHigh_resolution.isChecked() else 0
+        self.controller.tell_downsample_all(s.downsample, highres)
 
         # 3. Re-apply all stored settings for the active board back to the hardware
         self._sync_board_settings_to_hardware(active_board)
@@ -3436,7 +3449,9 @@ class MainWindow(TemplateBaseClass):
             if s.dotwochannel[board + 1]:
                 s.dotwochannel[board + 1] = False
                 setupboard(self.controller.usbs[board + 1], s.dopattern, False, s.dooverrange, s.basevoltage == 200)
-                self.controller.tell_downsample(self.controller.usbs[board + 1], s.downsample, board + 1)
+                highres = 1 if self.ui.actionHigh_resolution.isChecked() else 0
+                self.controller.tell_downsample_all(s.downsample, highres)  # all boards: mixed modes may have changed
+                self.time_changed()  # which can change the downsample factor, and so the time axis
                 print(f"Auto-configured board {board+1} to single-channel mode for oversampling")
 
             # Ensure board N+1 is on external trigger (this was already done, but moved here for clarity)

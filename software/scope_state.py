@@ -78,7 +78,8 @@ class ScopeState:
         self.downsample = 0
         self.downsamplefactor = 1
         self.downsamplezoom = 1
-        self.downsamplemerging = 1
+        self.downsamplemerging = 1  # of the last board told (all boards agree unless single- and two-channel boards are mixed)
+        self.downsamplemerging_board = [1] * num_boards  # per board: single- and two-channel boards merge differently at some downsample settings
         self.doresamp = [0] * (num_boards * num_chan_per_board)  # Per-channel resamp
         self.saved_doresamp = [4] * (num_boards * num_chan_per_board)  # Per-channel saved resamp value
         self.resamp_overridden = [False] * (num_boards * num_chan_per_board)  # Per-channel flag: has user manually set resamp?

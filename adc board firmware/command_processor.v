@@ -106,7 +106,7 @@ module command_processor (
 
 );
 
-integer version = 32, version_minor = 2; // firmware versions
+integer version = 32, version_minor = 3; // firmware versions
 
 // these first 10 debugout's go to LEDs on the board
 assign debugout[0] = clkswitch;
@@ -137,7 +137,9 @@ reg [ 3:0]  state = INIT;
 reg         didbootup = 0;
 integer     watchdog_counter = 0;
 integer     watchdog_timer = 0; // counts up to WATCHDOG_LIMIT
-localparam  WATCHDOG_LIMIT = 500_000_000; // 10 seconds at 50 MHz
+parameter   WATCHDOG_LIMIT = 500_000_000; // 10 seconds at 50 MHz
+parameter   RX_TIMEOUT = 25_000_000; // 0.5 seconds at 50 MHz: drop a partly received command if the rest never comes
+integer     rx_idle_timer = 0; // clocks since the last byte of a partly received command
 reg [ 3:0]  rx_counter = 0;
 reg [ 7:0]  rx_data[7:0];
 integer     length = 0;
@@ -172,6 +174,18 @@ integer     eventtime_sync = 0;
 reg [7:0]   boardin_sync = 0;
 reg [15:0]   phase_diff_sync = 0, phase_diff_sync1 = 0;
 reg [15:0]   phase_diff_b_sync = 0, phase_diff_b_sync1 = 0;
+
+// Trigger threshold in ADC counts, 16*(x-128)+8, from a sum of 8-bit settings (level +- hysteresis +- runt width).
+// Saturated to the 12-bit signed ADC range: a threshold beyond full scale must stay there, not wrap to the other end.
+function automatic [11:0] thresh_from_setting(input integer x);
+   integer t;
+   begin
+      t = 16*(x - 128) + 8;
+      if (t > 2047) t = 2047;
+      else if (t < -2048) t = -2048;
+      thresh_from_setting = t[11:0];
+   end
+endfunction
 
 // Sequence of register writes that triggers sending 4 bytes usb response.
 `define SEND_STD_USB_RESPONSE \
@@ -235,6 +249,15 @@ always @ (posedge clk) begin
       channel2 <= 6'd0;
       triggerlive <= 1'b0;
       didreadout <= 1'b0;
+      rx_idle_timer <= 0;
+      // leave no command half done (e.g. after the watchdog), so the next one starts from the beginning
+      spicscounter <= 0;
+      flashstate <= 0;
+      flashbusycounter <= 0;
+      flash_rden <= 1'b0;
+      flash_read <= 1'b0;
+      flash_write <= 1'b0;
+      flash_bulk_erase <= 1'b0;
       if (didbootup) state <= RX;
       else state <= BOOTUP;
    end
@@ -242,11 +265,19 @@ always @ (posedge clk) begin
    RX : begin
       if (i_tvalid) begin // get 8 bytes
          rx_data[rx_counter] <= i_tdata;
+         rx_idle_timer <= 0;
          if (rx_counter==7) begin
             state <= PROCESS;
             rx_counter <= 0;
          end
          else rx_counter <= rx_counter + 4'd1;
+      end
+      else if (rx_counter != 0) begin // in the middle of a command
+         if (rx_idle_timer >= RX_TIMEOUT) begin // the rest never came: drop it, so later commands aren't misaligned
+            rx_counter <= 0;
+            rx_idle_timer <= 0;
+         end
+         else rx_idle_timer <= rx_idle_timer + 1;
       end
    end
 
@@ -439,21 +470,21 @@ always @ (posedge clk) begin
             // No runt rejection: set thresh2 to min/max
             lowerthresh <= {
                 -12'd2048, // lowerthresh2
-                ((rx_data[1] - rx_data[2] - 12'd128)<<4) + 12'd8 // lowerthresh
+                thresh_from_setting(rx_data[1] - rx_data[2]) // lowerthresh
                 };
             upperthresh <= {
                 12'd2047,  // upperthresh2
-                ((rx_data[1] + rx_data[2] - 12'd128)<<4) + 12'd8 // upperthresh
+                thresh_from_setting(rx_data[1] + rx_data[2]) // upperthresh
                 };
          end else begin
             // Runt rejection enabled
             lowerthresh <= {
-                ((rx_data[1] - rx_data[2] - rx_data[7] - 12'd128)<<4) + 12'd8,  // lowerthresh2
-                ((rx_data[1] - rx_data[2] - 12'd128)<<4) + 12'd8 // lowerthresh
+                thresh_from_setting(rx_data[1] - rx_data[2] - rx_data[7]),  // lowerthresh2
+                thresh_from_setting(rx_data[1] - rx_data[2]) // lowerthresh
                 };
             upperthresh <= {
-                ((rx_data[1] + rx_data[2] + rx_data[7] - 12'd128)<<4) + 12'd8, // upperthresh2
-                ((rx_data[1] + rx_data[2] - 12'd128)<<4) + 12'd8 // upperthresh
+                thresh_from_setting(rx_data[1] + rx_data[2] + rx_data[7]), // upperthresh2
+                thresh_from_setting(rx_data[1] + rx_data[2]) // upperthresh
                 };
          end
          ram_preoffset <= (rx_data[3][1:0]<<8) + rx_data[4];
