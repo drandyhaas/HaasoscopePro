@@ -59,6 +59,21 @@ def level_crossings(y, level, hyst, rising=True):
     return 0.5 * (interpolate(first) + interpolate(last))
 
 
+def crossing_hysteresis(y, level, minimum=0.0):
+    """Half-width of a hysteresis band around `level` for counting y's crossings of it (see level_crossings): at least
+    `minimum`, 5% of y's swing and 4 sigma of its noise (estimated from the second differences, which a smooth signal
+    hardly has), but at most half the distance from `level` to y's extremes. 0 if y doesn't go to both sides of it."""
+    y = np.asarray(y, dtype=float)
+    finite = y[np.isfinite(y)]
+    if finite.size < 3:
+        return 0.0
+    y_min, y_max = np.min(finite), np.max(finite)
+    noise = np.median(np.abs(np.diff(finite, 2))) / 0.6745 / np.sqrt(6)
+    hyst = max(minimum, 0.05 * (y_max - y_min), 4 * noise)
+    hyst = min(hyst, 0.5 * min(y_max - level, level - y_min))
+    return float(hyst) if hyst > 0 else 0.0
+
+
 def _crossing_period(y, samples_per_period):
     """Refines a period estimate (in samples) from the signal's own level crossings: smooths y a little, then fits a
     line to the times of the successive crossings of its mid level (with hysteresis), separately for the rising and the
@@ -433,7 +448,9 @@ class DataProcessor:
             #print("board",board_idx,"totdistcorr", s.totdistcorr[board_idx])
 
     def _calculate_pulse_width(self, x_data, y_data, vline, threshold):
-        """Calculate the width of the pulse nearest to the trigger point (vline).
+        """Calculate the width of the pulse nearest to the trigger point (vline): the time from the threshold crossing
+        nearest it to the next one (or the previous one, if there is no next one). The crossings are counted with
+        hysteresis (see level_crossings), so noise on an edge doesn't make a short pulse.
 
         Args:
             x_data: Time data
@@ -442,67 +459,28 @@ class DataProcessor:
             threshold: Signal threshold (typically 50% between min and max)
 
         Returns:
-            Pulse width in nanoseconds, or 0 if no pulse found
+            Pulse width in x units, or 0 if no pulse found
         """
-        if len(y_data) < 2:
+        y_data = np.asarray(y_data, dtype=float)
+        x_data = np.asarray(x_data, dtype=float)
+        if len(y_data) < 2 or len(x_data) != len(y_data):
             return 0.0
 
-        # Find all threshold crossings
-        crossings = np.where(np.diff(np.sign(y_data - threshold)))[0]
-
+        hyst = crossing_hysteresis(y_data, threshold)
+        if not hyst > 0:
+            return 0.0
+        # (with hysteresis, rising and falling crossings alternate)
+        crossings = np.sort(np.concatenate((level_crossings(y_data, threshold, hyst, rising=True),
+                                            level_crossings(y_data, threshold, hyst, rising=False))))
         if len(crossings) < 2:
             # Need at least 2 crossings for a pulse
             return 0.0
+        times = np.interp(crossings, np.arange(len(x_data)), x_data)
 
-        # Find the crossing closest to vline
-        closest_crossing_idx = np.argmin(np.abs(x_data[crossings] - vline))
-        crossing_pos = crossings[closest_crossing_idx]
-
-        # Determine if this is a rising or falling edge
-        is_rising = y_data[crossing_pos + 1] > y_data[crossing_pos]
-
-        # Find the next opposite-direction crossing
-        next_crossing_idx = None
-        for i in range(closest_crossing_idx + 1, len(crossings)):
-            next_pos = crossings[i]
-            next_is_rising = y_data[next_pos + 1] > y_data[next_pos]
-            if next_is_rising != is_rising:
-                next_crossing_idx = i
-                break
-
-        # If no opposite crossing found, try looking backwards
-        if next_crossing_idx is None:
-            for i in range(closest_crossing_idx - 1, -1, -1):
-                prev_pos = crossings[i]
-                prev_is_rising = y_data[prev_pos + 1] > y_data[prev_pos]
-                if prev_is_rising != is_rising:
-                    next_crossing_idx = i
-                    break
-
-        if next_crossing_idx is None:
-            # No opposite crossing found
-            return 0.0
-
-        # Interpolate to find exact crossing times
-        def interpolate_crossing(idx):
-            y1 = y_data[crossings[idx]]
-            y2 = y_data[crossings[idx] + 1]
-            x1 = x_data[crossings[idx]]
-            x2 = x_data[crossings[idx] + 1]
-            # Linear interpolation: x = x1 + (threshold - y1) / (y2 - y1) * (x2 - x1)
-            if abs(y2 - y1) > 1e-10:
-                fraction = (threshold - y1) / (y2 - y1)
-                return x1 + fraction * (x2 - x1)
-            else:
-                return x1
-
-        crossing_time = interpolate_crossing(closest_crossing_idx)
-        next_crossing_time = interpolate_crossing(next_crossing_idx)
-
-        # Calculate pulse width in nanoseconds
-        pulse_width_ns = abs(next_crossing_time - crossing_time)
-
-        return pulse_width_ns
+        # The crossing closest to vline, and the next (else the previous) one, which goes the other way
+        nearest = int(np.argmin(np.abs(times - vline)))
+        other = nearest + 1 if nearest + 1 < len(times) else nearest - 1
+        return float(abs(times[other] - times[nearest]))
 
     def _calculate_period_trig_crossings(self, x_data, y_data, channel_index):
         """Calculate the period (in x units) as the average time between the crossings of the trigger threshold in the
@@ -521,16 +499,8 @@ class DataProcessor:
         hline_pos = (state.triggerlevel - 127) * level_step
         hline_threshold = hline_pos + state.triggerdelta[board_idx] * level_step
 
-        finite = y_data[np.isfinite(y_data)]
-        if finite.size < 2:
-            return 0.0
-        y_min, y_max = np.min(finite), np.max(finite)
-        # Hysteresis: at least the trigger's own (it arms delta steps on the other side of the level), 5% of the signal's
-        # swing, and 4 sigma of its noise (estimated from the second differences, which a smooth signal hardly has)...
-        noise = np.median(np.abs(np.diff(finite, 2))) / 0.6745 / np.sqrt(6) if finite.size > 2 else 0.0
-        hyst = max(state.triggerdelta[board_idx] * level_step, 0.05 * (y_max - y_min), 4 * noise)
-        # ... but the band has to stay well inside the signal's range, or the crossings can't be told
-        hyst = min(hyst, 0.5 * min(y_max - hline_threshold, hline_threshold - y_min))
+        # Hysteresis: at least the trigger's own (it arms delta steps on the other side of the level)
+        hyst = crossing_hysteresis(y_data, hline_threshold, state.triggerdelta[board_idx] * level_step)
         if not hyst > 0:
             return 0.0  # the signal doesn't cross the threshold
 
