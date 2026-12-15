@@ -164,7 +164,10 @@ def main():
                     sock.sendall(b"*IDN?\n")
                     idn = sock.recv(4096).decode(errors="replace").strip()
                     check(idn.startswith("DrAndyHaas"), f"*IDN? -> {idn!r}")
-                    events = [read_waveform(sock) for _ in range(5)]
+                    events = []
+                    for _ in range(5):  # (K returns the latest event right away, so space them out)
+                        events.append(read_waveform(sock))
+                        time.sleep(0.5)
                 seqnums = [e[0] for e in events]
                 check(seqnums[-1] > seqnums[0], f"it keeps acquiring events (sequence numbers {seqnums})")
                 chans = events[-1][1]
