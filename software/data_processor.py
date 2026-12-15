@@ -1,12 +1,12 @@
 # data_processor.py
 
+import functools
 import numpy as np
 import struct
 import warnings
 import math
 from scipy.signal import butter, filtfilt, find_peaks
 from scipy.optimize import curve_fit
-from scipy.fft import fft, fftfreq
 
 
 # #############################################################################
@@ -25,31 +25,126 @@ def fit_rise(x: np.ndarray, top: float, left: float, slope: float, bot: float) -
     return val
 
 
+def level_crossings(y, level, hyst, rising=True):
+    """Returns the (fractional) sample positions where y crosses `level` going up (or down, if not rising), with
+    hysteresis, like a Schmitt trigger: a crossing counts only once y has gone from below level-hyst to above
+    level+hyst, so noise that wanders back and forth across `level` on a slow edge makes one crossing, not many.
+    Each crossing is placed midway between the first and the last time y passes `level` on its way through the band
+    (interpolating linearly between samples). Non-finite samples count as inside the band."""
+    y = np.asarray(y, dtype=float)
+    if not rising:
+        y, level = -y, -level
+    hyst = abs(hyst)
+    if len(y) < 2 or not np.isfinite(level) or not np.isfinite(hyst):
+        return np.empty(0)
+    with np.errstate(invalid='ignore'):
+        state = np.zeros(len(y), dtype=np.int8)  # -1 below the band, +1 above it, 0 inside
+        state[y < level - hyst] = -1
+        state[y > level + hyst] = 1
+        up = np.flatnonzero((y[:-1] <= level) & (y[1:] > level))  # each sample after which y passes `level` going up
+    outside = np.flatnonzero(state)
+    if outside.size < 2 or up.size == 0:
+        return np.empty(0)
+    s = state[outside]
+    k = np.flatnonzero((s[:-1] == -1) & (s[1:] == 1))
+    lo, hi = outside[k], outside[k + 1]  # last sample below the band, first one above it
+    first = np.searchsorted(up, lo, side='left')
+    last = np.searchsorted(up, hi, side='left') - 1
+    ok = (first <= last) & (first < up.size) & (last >= 0)  # y can only miss `level` in between by being NaN there
+    first, last = up[first[ok]], up[last[ok]]
+
+    def interpolate(j):
+        return j + (level - y[j]) / (y[j + 1] - y[j])
+
+    return 0.5 * (interpolate(first) + interpolate(last))
+
+
+def _crossing_period(y, samples_per_period):
+    """Refines a period estimate (in samples) from the signal's own level crossings: smooths y a little, then fits a
+    line to the times of the successive crossings of its mid level (with hysteresis), separately for the rising and the
+    falling ones. Returns the period in samples, or None if there aren't two crossings in the same direction, or if their
+    spacing is irregular (noise, or a waveform that crosses its mid level more than twice a period)."""
+    # Averaging blocks of samples (64 a period: less work for long records), then a moving average over a 16th of a
+    # period, lowers the noise; it delays all the crossings alike
+    width = max(1, int(samples_per_period / 64))
+    if width > 1:
+        y = y[:len(y) // width * width].reshape(-1, width).mean(axis=1)
+    smooth = int(samples_per_period / width / 16)
+    if smooth > 1:
+        csum = np.concatenate(([0.0], np.cumsum(y)))
+        y = (csum[smooth:] - csum[:-smooth]) / smooth
+    lo, hi = np.min(y), np.max(y)
+    if not hi > lo:
+        return None
+    mid, hyst = (lo + hi) / 2, 0.15 * (hi - lo)
+    slopes, weights = [], []
+    for rising in (True, False):
+        t = level_crossings(y, mid, hyst, rising)
+        if len(t) < 2:
+            continue
+        gaps = np.diff(t)
+        median_gap = np.median(gaps)
+        if np.any(np.abs(gaps - median_gap) > 0.25 * median_gap):
+            return None  # a missed or extra crossing
+        n = np.arange(len(t))
+        slopes.append(np.polyfit(n, t, 1)[0])
+        weights.append(len(t) * (len(t) ** 2 - 1))  # the fitted slope's variance goes as 1/(n(n^2-1))
+    if not slopes:
+        return None
+    return float(np.average(slopes, weights=weights)) * width
+
+
+@functools.lru_cache(maxsize=8)
+def _hann_window(n):
+    window = np.hanning(n)  # (slow to compute for long records, and measured ones keep their length)
+    window.flags.writeable = False
+    return window
+
+
 def find_fundamental_frequency_scipy(signal: np.ndarray, sampling_rate: float) -> float:
-    """Finds the dominant frequency in a signal using FFT and SciPy's find_peaks."""
-    if len(signal) < 2 or sampling_rate <= 0:
+    """Finds the frequency (Hz) of the fundamental of a signal sampled at sampling_rate (Hz), or 0 if it can't.
+
+    The FFT (Hann window, after removing the DC level) finds the fundamental, as the lowest-frequency peak that is at
+    least a quarter of the highest one, and interpolates between the FFT bins around it. When the signal holds at least
+    one whole period, the spacing of its level crossings refines that (the FFT alone is biased when there are only
+    a few periods); the refined value is used only if it agrees with the FFT's to within a bin."""
+    y = np.asarray(signal, dtype=float)
+    n = len(y)
+    if n < 4 or not sampling_rate > 0 or not np.all(np.isfinite(y)):
         return 0.0
-    n = len(signal)
-    fft_values = fft(signal)
-    frequencies = fftfreq(n, 1 / sampling_rate)
+    if np.ptp(y) <= 1e-12 * (1.0 + np.max(np.abs(y))):
+        return 0.0  # flat
 
-    positive_mask = frequencies > 0
-    if not np.any(positive_mask):
+    window = _hann_window(n)
+    y = y - np.dot(y, window) / np.sum(window)  # remove the DC level the window sees, so none leaks into the low bins
+    mags = np.abs(np.fft.rfft(y * window))
+    mags[0] = 0.0
+    # (a zero past the last bin lets find_peaks count a peak there; it never counts bin 0)
+    peaks, _ = find_peaks(np.append(mags, 0.0), height=np.max(mags) / 4)
+    if peaks.size == 0:
         return 0.0
-
-    positive_freqs = frequencies[positive_mask]
-    positive_mags = np.abs(fft_values[positive_mask])
-
-    if not positive_mags.any():
+    k = int(peaks[0])
+    # Interpolate the peak position between bins: for a Hann window, the ratio a of the larger neighbour to the peak
+    # bin puts a pure tone (2a - 1)/(a + 1) bins from the peak bin, towards that neighbour
+    left = mags[k - 1] if k >= 1 else 0.0
+    right = mags[k + 1] if k + 1 < len(mags) else 0.0
+    if right >= left:
+        a = right / mags[k]
+        delta = (2 * a - 1) / (a + 1)
+    else:
+        a = left / mags[k]
+        delta = -(2 * a - 1) / (a + 1)
+    bin_fft = k + float(np.clip(delta, -0.5, 0.5))
+    if bin_fft <= 0:
         return 0.0
+    freq = bin_fft * sampling_rate / n
 
-    # Find peaks that are at least 25% of the max peak height to filter noise
-    peak_indices, _ = find_peaks(positive_mags, height=np.max(positive_mags) / 4)
-    if not peak_indices.any():
-        return 0.0
-
-    # The fundamental is assumed to be the lowest-frequency, significant peak
-    return positive_freqs[peak_indices[0]]
+    samples_per_period = n / bin_fft
+    if 6 <= samples_per_period <= 2 * n:  # (with fewer samples per period, the FFT has plenty of periods to go on)
+        period = _crossing_period(y, samples_per_period)
+        if period and abs(n / period - bin_fft) < 1.0:
+            freq = sampling_rate / period
+    return float(freq)
 
 
 def format_freq(freq_hz: float, suffix="Hz", dostr=True):
