@@ -149,7 +149,10 @@ def autocalibration(main_window, num_events=100, board=None):
 
 
 def do_meanrms_calibration(main_window, doprint=False):
-    """Calculates and applies DC offset and amplitude (RMS) corrections between two boards."""
+    """
+    Calculates and applies DC offset and amplitude (RMS) corrections between the two boards of each oversampling pair.
+    They are kept in the slot of the pair's even board, which DataProcessor applies to the pair's odd board.
+    """
     s = main_window.state
 
     for board_idx in range(s.num_board):
@@ -175,7 +178,7 @@ def do_meanrms_calibration(main_window, doprint=False):
 
             if len(yc1) < 10 or len(yc2) < 10:
                 #print("Mean/RMS calibration failed: not enough data in window.")
-                return
+                continue  # (the other pairs may still have data in it)
 
             # Calculate mean and standard deviation for each channel
             mean_primary = np.mean(yc1)
@@ -192,7 +195,7 @@ def do_meanrms_calibration(main_window, doprint=False):
             #print("mean_primary, mean_secondary:",mean_primary,mean_secondary)
             # Apply damping (only 10% of correction) to prevent oscillation with high-frequency signals
             damping_factor = 0.1
-            s.extrigboardmeancorrection[s.activeboard] += damping_factor * max(min(mean_cor,1),-1) # cap the correction just in case
+            s.extrigboardmeancorrection[board_idx] += damping_factor * max(min(mean_cor,1),-1) # cap the correction just in case
 
             # The correction to MULTIPLY the secondary data by is (primary / secondary)
             #print("std_primary, std_secondary:",std_primary,std_secondary)
@@ -200,9 +203,9 @@ def do_meanrms_calibration(main_window, doprint=False):
                 std_corr = std_primary / std_secondary
                 # Apply geometric damping for multiplicative correction
                 std_corr_damped = std_corr ** damping_factor  # Interpolate between 1.0 and std_corr
-                s.extrigboardstdcorrection[s.activeboard] *= max(min(std_corr_damped,1.2),0.83) #  cap the correction just in case
+                s.extrigboardstdcorrection[board_idx] *= max(min(std_corr_damped,1.2),0.83) #  cap the correction just in case
 
             if doprint:
-                print(f"Updated corrections to be applied to board {s.activeboard + 1}: "
-                      f"Mean+={s.extrigboardmeancorrection[s.activeboard]:.4f}, "
-                      f"Std*={s.extrigboardstdcorrection[s.activeboard]:.4f}")
+                print(f"Updated corrections to be applied to board {board_idx + 1}: "
+                      f"Mean+={s.extrigboardmeancorrection[board_idx]:.4f}, "
+                      f"Std*={s.extrigboardstdcorrection[board_idx]:.4f}")

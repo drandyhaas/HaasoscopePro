@@ -1214,10 +1214,9 @@ class MainWindow(TemplateBaseClass):
         if calibrating:
             return False
 
-        # Do mean rms calibration for oversampling boards if needed
-        for board_idx in range(s.num_board):
-            if s.dooversample[board_idx] and board_idx % 2 == 0:
-                do_meanrms_calibration(self)
+        # Do mean rms calibration for oversampling boards if needed (once: it goes through all the oversampling pairs)
+        if any(s.dooversample[board_idx] for board_idx in range(0, s.num_board - 1, 2)):
+            do_meanrms_calibration(self)
 
         # Check if autocalibration is collecting data
         # (a re-run is requested for the pair that was calibrated, whichever board is active now)
