@@ -33,6 +33,7 @@ class HardwareController:
         self.phasenbad_data = [[0] * 12 for _ in range(self.num_board)]  # data words with bit errors, per sweep step
         self.sweep_after_reset = [True] * self.num_board  # the current sweep follows a PLL reset
         self.sweep_skip_event = [False] * self.num_board  # don't use the next event for the sweep
+        self.drawing_before_sweep = True  # whether drawing was on before the sweeps (restored when all are done)
         self.board_temps = [None] * self.num_board  # latest temperature read by update_fan
         self.cal_temps = [None] * self.num_board  # temperature at the last calibration
         self.recenter_temp_step = 3.0  # re-center the LVDS phase when the temperature has changed this much (C)
@@ -166,7 +167,11 @@ class HardwareController:
         """
         usb = self.usbs[board_idx]
         s = self.state
-        if all(x == -10 for x in s.plljustreset): s.depth_before_pllreset = s.expect_samples  # make sure we're the first board doing pllreset
+        if all(x == -10 for x in s.plljustreset):  # make sure we're the first board doing pllreset
+            s.depth_before_pllreset = s.expect_samples
+            # (and restore drawing as it was, not just turn it on: it can be off for the Drawing menu item, or an
+            # autocalibration)
+            self.drawing_before_sweep = s.dodrawing
         s.plljustresetdir[board_idx] = 1
         s.phasenbad[board_idx] = [0] * 12
         self.phasenbad_data[board_idx] = [0] * 12
@@ -316,7 +321,7 @@ class HardwareController:
 
             # Only re-enable drawing if no other board is still calibrating.
             if all_calibrations_finished:
-                s.dodrawing = True
+                s.dodrawing = self.drawing_before_sweep
 
                 # Show trigger lines and arrows now that calibration is complete
                 main_window.plot_manager.show_trigger_lines()

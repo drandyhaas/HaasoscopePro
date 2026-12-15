@@ -1213,8 +1213,10 @@ class MainWindow(TemplateBaseClass):
             s.pll_reset_grace_period -= 1
 
         # Events taken while a board calibrates its LVDS phase are only for that (they hold the ADC test pattern, or
-        # data with bit errors): don't draw, record, measure or calibrate with them
-        if calibrating:
+        # data with bit errors): don't draw, record, measure or calibrate with them. Nor with one whose bad clocks
+        # just started a calibration: e.g. an autocalibration taking it as its first event would remember drawing as
+        # off (the sweep had just turned it off), and leave it off when done.
+        if calibrating or any(p > -10 for p in s.plljustreset):
             return False
 
         # Do mean rms calibration for oversampling boards if needed (once: it goes through all the oversampling pairs)
