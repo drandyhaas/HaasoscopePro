@@ -188,6 +188,8 @@ class MainWindow(TemplateBaseClass):
                     self.ui.trigger_delay_box.setEnabled(False)
                     self.ui.trigger_holdoff_box.setEnabled(False)
                     print("Warning: Firmware v30+ needed for trigger delay and holdoff, disabling control.")
+                # Offer boards with older firmware the one this software comes with (once the window is shown)
+                QtCore.QTimer.singleShot(1000, self.offer_firmware_update)
 
         else:  # Handle the case where no boards were found
             print("WARNING: No Haasoscope Pro boards found. Running in offline mode.")
@@ -2565,29 +2567,113 @@ class MainWindow(TemplateBaseClass):
         reply = QMessageBox.question(self, 'Confirmation', f'Update firmware on board {board} with firmware {self.state.firmwareversion[board]}.{self.state.firmwareversion_minor[board]}\nto the one in this software?',
                                      QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if reply == QMessageBox.No: return
+        self.update_firmware_on_boards([board])
+
+    def update_firmware_on_boards(self, boards):
+        """Writes the firmware this software comes with to the boards' flash, one board after the other (stopping at the
+        first that fails), with a progress dialog, then says how it went. After a successful update the board loads the
+        new firmware (see HardwareController.update_firmware), and acquisition stays off until the program is
+        restarted."""
+        from PyQt5.QtWidgets import QProgressDialog
+        from PyQt5.QtCore import Qt
+
         if not self.state.paused: self.dostartstop()  # Pause
 
         # Prepare boards: disable rolling and set all to external trigger to prevent lvdsout_trig generation
         self._prepare_boards_for_firmware_operation()
 
-        # Create progress dialog
-        progress = QProgressDialog("Starting firmware update...", None, 0, 100, self)
-        progress.setWindowTitle("Firmware Update")
-        progress.setWindowModality(Qt.WindowModal)
-        progress.setMinimumDuration(0)
-        progress.setCancelButton(None)  # No cancel button
-        progress.show()
+        results, updated = [], 0
+        for n, board in enumerate(boards):
+            # Create progress dialog
+            title = "Firmware Update" + (f" (board {board}, {n + 1} of {len(boards)})" if len(boards) > 1 else "")
+            progress = QProgressDialog("Starting firmware update...", None, 0, 100, self)
+            progress.setWindowTitle(title)
+            progress.setWindowModality(Qt.WindowModal)
+            progress.setMinimumDuration(0)
+            progress.setCancelButton(None)  # No cancel button
+            progress.show()
 
-        def progress_callback(label, value, maximum):
-            progress.setLabelText(label)
-            progress.setValue(value)
-            QtWidgets.QApplication.processEvents()  # Allow UI to update
+            def progress_callback(label, value, maximum):
+                progress.setLabelText(label)
+                progress.setValue(value)
+                QtWidgets.QApplication.processEvents()  # Allow UI to update
 
-        success, message = self.controller.update_firmware(board, progress_callback=progress_callback)
+            success, message = self.controller.update_firmware(board, progress_callback=progress_callback)
+            progress.close()
+            results.append(f"Board {board}: {message}" if len(boards) > 1 else message)
+            if not success:
+                break
+            updated += 1
 
-        progress.close()
-        QMessageBox.information(self, "Firmware Update", message)
-        if success: self.ui.runButton.setEnabled(False)
+        if updated: self.ui.runButton.setEnabled(False)
+        QMessageBox.information(self, "Firmware Update", "\n".join(results))
+
+    # A file listing the firmware versions whose update the user chose to skip
+    FIRMWARE_SKIP_FILE = os.path.join(os.path.expanduser("~"), ".haasoscope_pro_firmware_skip")
+
+    @staticmethod
+    def firmware_name(version, version_minor):
+        return f"{version}.{version_minor}" if version_minor >= 0 else f"{version}"
+
+    def offer_firmware_update(self):
+        """At startup: if any board's firmware differs from the one this software comes with (state.firmware_in_software),
+        offers to install that one now (an update, or a downgrade for a board with newer firmware), later (asked again
+        at the next start), or never for this version. Dummy boards (version 1000000 and up) are left out."""
+        s = self.state
+        bundled = tuple(s.firmware_in_software)
+        bundled_name = self.firmware_name(*bundled)
+        versions = {b: (s.firmwareversion[b], s.firmwareversion_minor[b]) for b in range(s.num_board)
+                    if 0 <= s.firmwareversion[b] < 1000000}
+        older = [b for b in versions if versions[b] < bundled]
+        newer = [b for b in versions if versions[b] > bundled]
+        if not older and not newer:
+            return
+        boards = older + newer
+        try:
+            with open(self.FIRMWARE_SKIP_FILE) as f:
+                skipped = bundled_name in [line.strip() for line in f]
+        except OSError:
+            skipped = False
+        if skipped:
+            print(f"Firmware {bundled_name} could be installed on board(s) {boards}, but you chose to skip it "
+                  f"(delete {self.FIRMWARE_SKIP_FILE} to be asked again).")
+            return
+
+        def board_list(bs):
+            return "\n".join(f"Board {b}: firmware {self.firmware_name(*versions[b])}" for b in bs)
+        text = f"This software comes with firmware {bundled_name}."
+        if older:
+            text += f"\n\nOlder firmware, which this would update:\n{board_list(older)}"
+        if newer:
+            text += (f"\n\nNewer firmware, made for a newer version of this software:\n{board_list(newer)}\n"
+                     f"Installing {bundled_name} on {'it' if len(newer) == 1 else 'them'} would be a downgrade. "
+                     f"Usually it is better to update this software instead (and keep the newer firmware).")
+        msg = QMessageBox(self)
+        msg.setIcon(QMessageBox.Information)
+        msg.setWindowTitle("Firmware Update Available" if not newer else "Different Firmware Version")
+        msg.setText(text)
+        msg.setInformativeText(f"Install firmware {bundled_name} now? This takes a few minutes per board. Don't unplug "
+                               "the boards meanwhile. Afterwards, restart this program (and power-cycle boards whose "
+                               "firmware was older than 29).\n\nYou can also do it later with the Update firmware "
+                               "menu item.")
+        buttons = {}
+        if older:
+            buttons[msg.addButton("Update" if not newer else "Update the older ones", QMessageBox.AcceptRole)] = older
+        if newer:
+            buttons[msg.addButton("Downgrade" if not older else "Update and downgrade all",
+                                  QMessageBox.AcceptRole)] = older + newer
+        msg.addButton("Later", QMessageBox.RejectRole)
+        skip_button = msg.addButton("Skip this version", QMessageBox.DestructiveRole)
+        msg.exec_()
+        clicked = msg.clickedButton()
+        if clicked in buttons:
+            self.update_firmware_on_boards(buttons[clicked])
+        elif clicked == skip_button:
+            try:
+                with open(self.FIRMWARE_SKIP_FILE, "a") as f:
+                    f.write(bundled_name + "\n")
+            except OSError as e:
+                print(f"Could not save the skipped firmware version: {e}")
 
     def verify_firmware(self):
         from PyQt5.QtWidgets import QProgressDialog
