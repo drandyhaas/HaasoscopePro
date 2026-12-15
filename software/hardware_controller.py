@@ -14,6 +14,8 @@ class HardwareControllerSignals(QtCore.QObject):
 class HardwareController:
     """Handles all direct communication with the Haasoscope hardware."""
 
+    ACQSTATES = {0, 1, 2, 5, 6, 7, 200, 242, 250, 251}  # the triggerer's acqstate values (firmware 28 and later)
+
     def __init__(self, usbs, state):
         self.usbs = usbs
         self.state = state
@@ -449,8 +451,11 @@ class HardwareController:
         self.usbs[board_idx].send(bytes([1, tt, is_two_channel + 2 * state.dooversample[board_idx], 99] +
                                        inttobytes(state.expect_samples + state.expect_samples_extra - state.triggerpos + 1)))
         triggercounter = self.usbs[board_idx].recv(4)
-        if len(triggercounter) < 4:
-            print(f"Board {board_idx}: short reply to the trigger status request")
+        # The reply is {sample_triggered (0-19), acqstate}, so bytes 2 and 3 are 0 and byte 0 is a triggerer state.
+        # Anything else means the command/reply stream is out of step (e.g. part of a command got lost), which
+        # otherwise can go on forever without a short reply: the board can even be parsing our polls as readouts.
+        if len(triggercounter) < 4 or triggercounter[0] not in self.ACQSTATES or triggercounter[2] or triggercounter[3]:
+            print(f"Board {board_idx}: bad reply to the trigger status request: {bytes(triggercounter).hex()}")
             self.resync(board_idx)
             return False
 
@@ -463,8 +468,8 @@ class HardwareController:
         state = self.state
         self.usbs[board_idx].send(bytes([2, 4, 100, 100, 100, 100, 100, 100]))
         res = self.usbs[board_idx].recv(4)
-        if len(res) < 4:
-            print(f"Board {board_idx}: short reply to the trigger phase request")
+        if len(res) < 4 or res[2] or res[3]:  # the reply is {triggerphase, downsamplemergingcounter}, so bytes 2 and 3 are 0
+            print(f"Board {board_idx}: bad reply to the trigger phase request: {bytes(res).hex()}")
             self.resync(board_idx)
             return False
         merging = state.downsamplemerging_board[board_idx]
