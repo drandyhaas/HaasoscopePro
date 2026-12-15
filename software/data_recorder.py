@@ -14,6 +14,7 @@ class DataRecorder:
         self.file_part = 0
         self.base_filename = ""
         self.record_dir = None
+        self.error = None  # why recording stopped by itself (e.g. disk full or drive removed), for the GUI to show
 
     def start(self):
         """Opens a new file for recording with a timestamp in its name."""
@@ -33,20 +34,26 @@ class DataRecorder:
         self.file_part += 1
         self.event_count = 0
 
+        filename = f"{self.base_filename}_part_{self.file_part}.csv"
         try:
-            filename = f"{self.base_filename}_part_{self.file_part}.csv"
             self.file_handle = open(filename, 'w')
             self.is_recording = True
             print(f"Recording started to {filename}")
             return True
-        except IOError:
+        except OSError as e:
+            self.file_handle = None
             self.is_recording = False
+            self.error = f"Could not open {filename} for recording: {e}"
+            print(self.error)
             return False
 
     def stop(self, reset=True):
         """Closes the recording file if it's open."""
         if self.is_recording and self.file_handle:
-            self.file_handle.close()
+            try:
+                self.file_handle.close()
+            except OSError as e:  # (closing flushes, which fails the same way a write does)
+                print(f"Error closing recording file {self.file_handle.name}: {e}")
             #print(f"Recording stopped. File {self.file_handle.name} closed.")
         self.file_handle = None
         self.is_recording = False
@@ -64,8 +71,9 @@ class DataRecorder:
         # Check if we need to roll over to a new file
         if self.event_count >= self.event_count_max:
             self.stop(reset=False)
-            self.start()  # This will open the next part
-            # After start(), self.is_recording will be True again if successful
+            if not self.start():  # This will open the next part
+                self.stop()  # (start() has set self.error)
+                return
 
         s = self.state
         num_channels = s.num_board * s.num_chan_per_board
@@ -98,5 +106,11 @@ class DataRecorder:
             else:
                 line_parts.append("off")
 
-        self.file_handle.write(','.join(line_parts) + '\n')
+        try:
+            self.file_handle.write(','.join(line_parts) + '\n')
+        except OSError as e:  # e.g. disk full, or the drive or network share went away: stop instead of crashing
+            self.error = f"Recording to {self.file_handle.name} stopped: {e}"
+            print(self.error)
+            self.stop()
+            return
         self.event_count += 1

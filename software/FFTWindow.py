@@ -69,7 +69,11 @@ class FFTWindow(FFTTemplateBaseClass):
         # --- State Variables ---
         self.dolog = False
         self.peak_hold_enabled = True
-        self.peak_hold_data = None
+        self.peak_hold_data = None  # The drawn peak hold line: max of the held channels that share its bins
+        # Each channel's own held maximum: {channel_name: y array}. Channels can have different
+        # numbers of bins (e.g. one board in two-channel mode), so they are held separately and
+        # only combined bin by bin when their lengths match.
+        self.channel_peak_hold = {}
         self.show_labels_enabled = True
         self.ui.actionPeak_hold.setChecked(True)
         self.ui.actionShow_peak_labels.setChecked(True)
@@ -94,35 +98,39 @@ class FFTWindow(FFTTemplateBaseClass):
         """Resets peak hold data and recalculates from currently displayed FFT data."""
         self.clear_peak_labels()
 
-        # Recalculate peak hold from current channel data
+        # Restart each channel's peak hold from its current data
         if self.peak_hold_enabled and len(self.channel_data_cache) > 0:
-            # Get all y-data from currently displayed channels
-            all_y_data = [y for _, y in self.channel_data_cache.values()]
-
-            # Find max at each frequency bin across all channels
-            if len(all_y_data) > 0 and len(all_y_data[0]) > 0:
-                max_across_channels = all_y_data[0].copy()
-                for other_y in all_y_data[1:]:
-                    if len(other_y) == len(max_across_channels):
-                        max_across_channels = np.maximum(max_across_channels, other_y)
-
-                # Set peak hold to current max
-                self.peak_hold_data = max_across_channels.copy()
-
-                # Update the peak hold line with recalculated data
-                # Use any channel's x_data (they should all be the same)
-                if len(self.channel_data_cache) > 0:
-                    # Get x_data from any channel (prefer active if available, otherwise first)
-                    if self.active_channel_name in self.channel_data_cache:
-                        x_data, _ = self.channel_data_cache[self.active_channel_name]
-                    else:
-                        # Use first channel's x_data
-                        x_data, _ = next(iter(self.channel_data_cache.values()))
-                    self.peak_hold_line.setData(x_data, self.peak_hold_data, skipFiniteCheck=True)
+            self.channel_peak_hold = {name: np.array(y, copy=True) for name, (_, y) in self.channel_data_cache.items()}
+            self._draw_peak_hold()
         else:
             # If peak hold is disabled or no data, just clear
+            self.channel_peak_hold = {}
             self.peak_hold_data = None
             self.peak_hold_line.clear()
+
+    def _draw_peak_hold(self):
+        """Draws the max of the per-channel peak holds against one channel's frequency bins.
+
+        The bins come from the active channel if it is displayed, otherwise from the first one;
+        channels with a different number of bins can't be combined with it and are left out.
+        Returns the x data drawn against, or None if there is nothing to draw.
+        """
+        if self.active_channel_name in self.channel_data_cache:
+            ref_name = self.active_channel_name
+        else:
+            ref_name = next(iter(self.channel_data_cache), None)
+        combined = None
+        if ref_name is not None:
+            ref_x, _ = self.channel_data_cache[ref_name]
+            for name, held in self.channel_peak_hold.items():
+                if name in self.channel_data_cache and len(held) == len(ref_x) and len(held) > 0:
+                    combined = held.copy() if combined is None else np.maximum(combined, held)
+        self.peak_hold_data = combined
+        if combined is None:
+            self.peak_hold_line.clear()
+            return None
+        self.peak_hold_line.setData(ref_x, combined, skipFiniteCheck=True)
+        return ref_x
 
     def reset_for_timescale_change(self):
         """Allows the main window to reset the pan/zoom state."""
@@ -143,6 +151,7 @@ class FFTWindow(FFTTemplateBaseClass):
     def toggle_peak_hold(self, checked):
         """Activates or deactivates the peak hold feature."""
         self.peak_hold_enabled = checked
+        self.channel_peak_hold = {}
         if not self.peak_hold_enabled:
             self.peak_hold_data = None
             self.peak_hold_line.clear()
@@ -227,65 +236,54 @@ class FFTWindow(FFTTemplateBaseClass):
             self.peak_hold_line.clear() # Ensure no stale line is drawn
             return
 
-        # --- Peak Hold Logic (based on max across ALL displayed channels) ---
+        # --- Peak Hold Logic (based on max across ALL displayed channels with matching bins) ---
         if self.peak_hold_enabled:
-            # Find the maximum magnitude across all displayed channels
-            if len(self.channel_data_cache) > 0:
-                # Get all y-data from all channels
-                all_y_data = [y for _, y in self.channel_data_cache.values()]
+            # Update this channel's own peak hold, restarting it if its number of bins changed
+            held = self.channel_peak_hold.get(channel_name)
+            if held is None or len(held) != len(y_data):
+                self.channel_peak_hold[channel_name] = np.array(y_data, copy=True)
+            else:
+                self.channel_peak_hold[channel_name] = np.maximum(held, y_data)
 
-                # Find max at each frequency bin across all channels
-                # All channels should have same length, use first one as reference
-                if len(all_y_data) > 0 and len(all_y_data[0]) > 0:
-                    max_across_channels = all_y_data[0].copy()
-                    for other_y in all_y_data[1:]:
-                        if len(other_y) == len(max_across_channels):
-                            max_across_channels = np.maximum(max_across_channels, other_y)
+            # Draw the combined peak hold, against the bins it was built on rather than this
+            # channel's, which may differ in length
+            hold_x = self._draw_peak_hold()
 
-                    # Update peak hold with max across all channels
-                    if self.peak_hold_data is None or len(self.peak_hold_data) != len(max_across_channels):
-                        self.peak_hold_data = max_across_channels.copy()
+            # --- Peak Label Logic (always update when peak hold updates) ---
+            self.clear_peak_labels()  # Clear old labels first
+            if hold_x is not None:
+                if self.show_labels_enabled and len(hold_x) > 0 and self.peak_hold_data is not None:
+                    min_freq_dist = (hold_x[-1] - hold_x[0]) * 0.05
+
+                    # Adapt peak finding strategy based on the y-axis scale
+                    if self.dolog:
+                        # On a log scale, find peaks that are significantly above the median
+                        log_data = np.log10(self.peak_hold_data + 1e-10)  # Add epsilon to avoid log(0)
+                        median_log = np.median(log_data)
+                        # A threshold of 1 means peaks must be at least 1 decade (10x) above the median
+                        peak_height_threshold = median_log + 0.5
+                        peaks, _ = find_peaks(log_data, height=peak_height_threshold)
                     else:
-                        self.peak_hold_data = np.maximum(self.peak_hold_data, max_across_channels)
+                        # On a linear scale, use a fraction of the max height
+                        peak_height_threshold = np.max(self.peak_hold_data) * 0.1
+                        peaks, _ = find_peaks(self.peak_hold_data, height=peak_height_threshold)
 
-                    # Optimization: Use skipFiniteCheck for faster setData
-                    self.peak_hold_line.setData(x_data, self.peak_hold_data, skipFiniteCheck=True)
-
-                    # --- Peak Label Logic (always update when peak hold updates) ---
-                    self.clear_peak_labels()  # Clear old labels first
-
-                    if self.show_labels_enabled and len(x_data) > 0 and self.peak_hold_data is not None:
-                        min_freq_dist = (x_data[-1] - x_data[0]) * 0.05
-
-                        # Adapt peak finding strategy based on the y-axis scale
-                        if self.dolog:
-                            # On a log scale, find peaks that are significantly above the median
-                            log_data = np.log10(self.peak_hold_data + 1e-10)  # Add epsilon to avoid log(0)
-                            median_log = np.median(log_data)
-                            # A threshold of 1 means peaks must be at least 1 decade (10x) above the median
-                            peak_height_threshold = median_log + 0.5
-                            peaks, _ = find_peaks(log_data, height=peak_height_threshold)
-                        else:
-                            # On a linear scale, use a fraction of the max height
-                            peak_height_threshold = np.max(self.peak_hold_data) * 0.1
-                            peaks, _ = find_peaks(self.peak_hold_data, height=peak_height_threshold)
-
-                        if len(peaks) > 0:
-                            peak_amplitudes = self.peak_hold_data[peaks]
-                            sorted_peak_indices = peaks[np.argsort(peak_amplitudes)[::-1]]
-                            labeled_peak_freqs = []
-                            for peak_idx in sorted_peak_indices:
-                                if len(labeled_peak_freqs) >= 20: break
-                                current_peak_freq = x_data[peak_idx]
-                                is_far_enough = all(abs(current_peak_freq - f) > min_freq_dist for f in labeled_peak_freqs)
-                                if is_far_enough:
-                                    peak_amp = self.peak_hold_data[peak_idx]
-                                    text_item = pg.TextItem(text=f"{current_peak_freq:.2f}", color=(255, 255, 0),
-                                                            anchor=(0.5, 1.5))
-                                    text_item.setPos(current_peak_freq, np.log10(peak_amp) if self.dolog else peak_amp)
-                                    self.plot.addItem(text_item)
-                                    self.peak_text_labels.append(text_item)
-                                    labeled_peak_freqs.append(current_peak_freq)
+                    if len(peaks) > 0:
+                        peak_amplitudes = self.peak_hold_data[peaks]
+                        sorted_peak_indices = peaks[np.argsort(peak_amplitudes)[::-1]]
+                        labeled_peak_freqs = []
+                        for peak_idx in sorted_peak_indices:
+                            if len(labeled_peak_freqs) >= 20: break
+                            current_peak_freq = hold_x[peak_idx]
+                            is_far_enough = all(abs(current_peak_freq - f) > min_freq_dist for f in labeled_peak_freqs)
+                            if is_far_enough:
+                                peak_amp = self.peak_hold_data[peak_idx]
+                                text_item = pg.TextItem(text=f"{current_peak_freq:.2f}", color=(255, 255, 0),
+                                                        anchor=(0.5, 1.5))
+                                text_item.setPos(current_peak_freq, np.log10(peak_amp) if self.dolog else peak_amp)
+                                self.plot.addItem(text_item)
+                                self.peak_text_labels.append(text_item)
+                                labeled_peak_freqs.append(current_peak_freq)
         else:
             self.peak_hold_line.clear()  # If peak hold is off, ensure line is clear
 

@@ -8,13 +8,16 @@ from data_processor import find_crossing_distance
 class AutocalibrationCollector:
     """Collects data over multiple events for autocalibration."""
 
-    def __init__(self, main_window, num_events):
+    def __init__(self, main_window, num_events, board):
         self.main_window = main_window
         self.num_events = num_events
         self.timeshifts = []
         self.s = main_window.state
-        self.c1 = self.s.activeboard * self.s.num_chan_per_board
-        self.c2 = (self.s.activeboard + 1) * self.s.num_chan_per_board
+        # The even board of the oversampling pair being calibrated. (Not the active board, which the user can change
+        # while the events are collected.)
+        self.board = board
+        self.c1 = board * self.s.num_chan_per_board
+        self.c2 = (board + 1) * self.s.num_chan_per_board
         self.events_collected = -1
         self.bad_events = 0
         self.sample_spacing = 1.0
@@ -32,7 +35,11 @@ class AutocalibrationCollector:
         c2data = self.main_window.xydata[self.c2]
         y1 = c1data[1]
         y2 = c2data[1]
-        self.sample_spacing = c1data[0][1] - c1data[0][0]
+        sample_spacing = c1data[0][1] - c1data[0][0]
+        if not sample_spacing > 0:  # (no time axis yet)
+            self.bad_events += 1
+            return None if self.bad_events > 50 else False
+        self.sample_spacing = sample_spacing
         self.TAD_PER_HALF_SAMPLE = 138.4 / (self.sample_spacing / 2.0)
 
         vline = self.main_window.plot_manager.otherlines['vline'].value()
@@ -51,7 +58,7 @@ class AutocalibrationCollector:
                 return False
 
             # Calculate offsets for this event
-            timeshift = edge1 - edge2 - (self.sample_spacing/2.0) + self.s.tad[self.s.activeboard]/self.TAD_PER_HALF_SAMPLE
+            timeshift = edge1 - edge2 - (self.sample_spacing/2.0) + self.s.tad[self.board]/self.TAD_PER_HALF_SAMPLE
             self.timeshifts.append(timeshift)
 
             if self.events_collected % 20 == 0:
@@ -67,8 +74,9 @@ class AutocalibrationCollector:
 
     def apply_calibration(self, dotad=True):
         """Apply the averaged calibration after collecting all events."""
-        if self.events_collected == 0:
+        if not self.timeshifts or not np.all(np.isfinite(self.timeshifts)):
             print("Error: No valid events collected for calibration?!")
+            self.timeshifts = []
             return
 
         # Calculate average time offset
@@ -86,37 +94,39 @@ class AutocalibrationCollector:
         #print(f"  Got {self.events_collected} events")
         print(f"  Samples delay: {sample_offset}")
         print(f"  TAD shift: {tadshift:.2f} +- {self.TAD_PER_HALF_SAMPLE*np.std(self.timeshifts)/math.sqrt(self.events_collected):.2f}")
-        print(f"  Old TAD was: {self.s.tad[self.s.activeboard]}")
+        print(f"  Old TAD was: {self.s.tad[self.board]}")
         #print(f"  Fine delay: {tadshiftround}")
 
         # Apply the averaged corrections
-        assert(self.s.activeboard%2==0) # we should be an even board
-        assert(self.s.activeboard<(self.s.num_board-1)) # we should not be the last board
-        self.s.toff[self.s.activeboard+1] += sample_offset # apply to other board of pair
+        board = self.board  # (even, and not the last board: checked by autocalibration)
+        self.s.toff[board+1] += sample_offset # apply to other board of pair
         #self.main_window.ui.ToffBox.setValue(self.s.toff[self.s.activeboard])
         if dotad:
             if tadshiftround > 255:
                 print("Required TAD shift is too large. Adjusting PLL a step down on other board.")
-                self.main_window.controller.do_phase(self.s.activeboard + 1, plloutnum=0, updown=0, pllnum=0)
-                self.main_window.controller.do_phase(self.s.activeboard + 1, plloutnum=1, updown=0, pllnum=0)
-                self.main_window.controller.do_phase(self.s.activeboard + 1, plloutnum=2, updown=0, pllnum=0)
-                self.s.extraphasefortad[self.s.activeboard + 1] = 1
+                self.main_window.controller.do_phase(board + 1, plloutnum=0, updown=0, pllnum=0)
+                self.main_window.controller.do_phase(board + 1, plloutnum=1, updown=0, pllnum=0)
+                self.main_window.controller.do_phase(board + 1, plloutnum=2, updown=0, pllnum=0)
+                self.s.extraphasefortad[board + 1] = 1
                 print("Asking for re-run of calibration.")
-                self.s.triggerautocalibration[self.s.activeboard] = True
+                self.s.triggerautocalibration[board] = True
             else:
                 print("Setting final fine delay:", tadshiftround)
-                for t in range(abs(self.s.tad[self.s.activeboard] - tadshiftround) + 5):
-                    current_tad = self.main_window.ui.tadBox.value()
-                    if abs(current_tad - tadshiftround) < 1:
-                        break
-                    new_tad = current_tad + 1 if current_tad < tadshiftround else current_tad - 1
-                    self.main_window.ui.tadBox.setValue(new_tad)
+                # Step the TAD one unit at a time, on this board directly (the TAD box acts on the active board)
+                target = min(max(tadshiftround, 0), 255)  # (the TAD register's range, as the TAD box's)
+                while self.s.tad[board] != target:
+                    self.s.tad[board] += 1 if self.s.tad[board] < target else -1
+                    self.main_window.controller.set_tad(board, self.s.tad[board])
                     time.sleep(.01)
+                if self.s.activeboard == board:  # show it
+                    self.main_window.ui.tadBox.blockSignals(True)
+                    self.main_window.ui.tadBox.setValue(self.s.tad[board])
+                    self.main_window.ui.tadBox.blockSignals(False)
                 print("Autocalibration finished.")
         self.timeshifts = [] # clear calibrations
 
 
-def autocalibration(main_window, num_events=100):
+def autocalibration(main_window, num_events=100, board=None):
     """
     Initiates automated calibration to align the timing of two boards.
     Averages over multiple events to reduce event-to-event fluctuations.
@@ -124,15 +134,18 @@ def autocalibration(main_window, num_events=100):
     Args:
         main_window: The main window object
         num_events: Number of events to average over (default: 100)
+        board: The even board of the oversampling pair (default: the active board)
     """
     s = main_window.state
-    if s.activeboard % 2 == 1 or not s.dooversample[s.activeboard]:
+    if board is None: board = s.activeboard
+    if board % 2 == 1 or board + 1 >= s.num_board or not s.dooversample[board]:
         print("Error: Please select the even-numbered board of an oversampling pair (e.g., 0, 2) to calibrate.")
+        s.triggerautocalibration[board] = False  # (don't retry every event)
         return
 
     print(f"Starting autocalibration: averaging over {num_events} events...")
     # Create a collector and register it with the main window
-    main_window.autocalib_collector = AutocalibrationCollector(main_window, num_events)
+    main_window.autocalib_collector = AutocalibrationCollector(main_window, num_events, board)
 
 
 def do_meanrms_calibration(main_window, doprint=False):

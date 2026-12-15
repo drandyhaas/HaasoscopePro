@@ -56,8 +56,25 @@ class HistogramWindow(QtWidgets.QWidget):
         if len(values) == 0:
             return
 
-        # Calculate histogram
-        y, x = np.histogram(list(values), bins=20)
+        # np.histogram can't pick a range from NaN or inf, which measurements of a math channel
+        # such as sqrt(A) or A/B produce, so histogram only the finite values
+        values = np.asarray(list(values), dtype=float)
+        finite = values[np.isfinite(values)]
+        num_dropped = len(values) - len(finite)
+        dropped_text = f", {num_dropped} not finite" if num_dropped else ""
+        y = x = None
+        if len(finite) > 0:
+            try:
+                y, x = np.histogram(finite, bins=20)
+            except ValueError:
+                # The values span more than a float can hold, so no finite-sized bins exist
+                pass
+        if y is None:
+            if self.bar_graph is not None:
+                self.plot_widget.removeItem(self.bar_graph)
+                self.bar_graph = None
+            self.plot_widget.setTitle(f'{measurement_name}: nothing to histogram (n={len(finite)}{dropped_text})', color='grey')
+            return
 
         # Use provided color or default to blue
         if brush_color is None:
@@ -71,7 +88,7 @@ class HistogramWindow(QtWidgets.QWidget):
             self.bar_graph.setOpts(x=x[:-1], height=y, width=(x[1]-x[0])*0.8, brush=brush_color)
 
         # Update title and axis label with unit
-        self.plot_widget.setTitle(f'{measurement_name} Distribution (n={len(values)})', color='grey')
+        self.plot_widget.setTitle(f'{measurement_name} Distribution (n={len(finite)}{dropped_text})', color='grey')
 
         # Update bottom axis label with unit if provided
         if unit:

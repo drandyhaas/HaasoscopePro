@@ -3,6 +3,9 @@
 
 import sys, os
 import json
+import math
+import re
+import traceback
 from PyQt5.QtWidgets import QMessageBox, QFileDialog, QListWidgetItem
 from PyQt5.QtGui import QColor
 from math_channels_window import MathChannelsWindow
@@ -28,6 +31,18 @@ def save_setup(main_window):
     if not os.path.splitext(filename)[1]:  # Check if there's no extension
         filename += ".json"
 
+    setup = _collect_setup(main_window)
+
+    try:
+        with open(filename, 'w') as f:
+            json.dump(setup, f, indent=2)
+        print(f"Setup saved to {filename}")
+    except Exception as e:
+        QMessageBox.warning(main_window, "Save Failed", f"Failed to save setup:\n{e}")
+
+
+def _collect_setup(main_window):
+    """Return the current scope setup, as a dict that save_setup() writes as JSON."""
     s = main_window.state
 
     # Collect all settings to save
@@ -217,12 +232,7 @@ def save_setup(main_window):
     if main_window.math_window is not None and len(main_window.math_window.custom_operations) > 0:
         setup['custom_operations'] = main_window.math_window.custom_operations
 
-    try:
-        with open(filename, 'w') as f:
-            json.dump(setup, f, indent=2)
-        print(f"Setup saved to {filename}")
-    except Exception as e:
-        QMessageBox.warning(main_window, "Save Failed", f"Failed to save setup:\n{e}")
+    return setup
 
 
 def load_setup(main_window):
@@ -240,22 +250,289 @@ def load_setup(main_window):
     if not filename:
         return
 
+    # Check the whole file, and fit it to this scope, before applying any of it
     try:
         with open(filename, 'r') as f:
             setup = json.load(f)
+        if not isinstance(setup, dict):
+            raise ValueError("The file does not contain a scope setup.")
+        notes = _fit_setup_to_scope(setup, main_window)
     except Exception as e:
         QMessageBox.warning(main_window, "Load Failed", f"Failed to load setup:\n{e}")
         return
+    for note in notes:
+        print(f"Load setup: {note}")
+
+    # The settings from before, to put back if applying the file still fails part way. (An exception would otherwise
+    # end the load half done, with the boards and the state disagreeing and acquisition left paused.)
+    try:
+        previous = json.loads(json.dumps(_collect_setup(main_window)))
+    except Exception:
+        previous = None
 
     # Pause acquisition during restoration
     was_paused = main_window.state.paused
     if not was_paused:
         main_window.dostartstop()
 
+    error = None
+    try:
+        _apply_setup(main_window, setup)
+    except Exception as e:
+        error = e
+        print(f"Failed to apply setup from {filename}:")
+        traceback.print_exc()
+        restored = False
+        if previous is not None:
+            try:
+                _apply_setup(main_window, previous)
+                restored = True
+            except Exception:
+                print("Failed to restore the previous setup:")
+                traceback.print_exc()
+
+    # Resume acquisition if it was running
+    if not was_paused:
+        main_window.dostartstop()
+
+    if error is not None:
+        outcome = "The previous settings were restored." if restored else "Some of its settings may have been applied."
+        QMessageBox.warning(main_window, "Load Failed",
+                            f"Failed to apply setup from:\n{filename}\n\n{error}\n\n{outcome}")
+        return
+    print(f"Setup loaded from {filename}")
+    QMessageBox.information(main_window, "Load Complete",
+                            f"Setup loaded from:\n{filename}" + "".join("\n\n" + note for note in notes))
+
+
+# Settings with one entry per board, and with one entry per channel. Some were a single value for all boards or channels
+# in older setup files: triggerdelta and triggertimethresh until 2025-10-09, the persist_* flags until 2025-10-15,
+# doresamp, saved_doresamp and pulse_stabilizer_enabled until 2025-10-20, and toff until 2025-11-09.
+_PER_BOARD_KEYS = ('dotwochannel', 'dooversample', 'dointerleaved', 'triggerdelta', 'triggerdelta2', 'triggerchan',
+                   'fallingedge', 'triggertype', 'triggertimethresh', 'trigger_delay', 'trigger_holdoff', 'doexttrig',
+                   'doextsmatrig', 'tad', 'toff', 'auxoutval', 'pulse_stabilizer_enabled')
+_PER_CHANNEL_KEYS = ('gain', 'offset', 'acdc', 'mohm', 'att', 'tenx', 'lpf', 'time_skew', 'channel_names', 'doresamp',
+                     'saved_doresamp', 'persist_time', 'persist_lines_enabled', 'persist_avg_enabled',
+                     'persist_heatmap_enabled', 'channel_enabled', 'channel_visible', 'channel_colors')
+_NUMBER_KEYS = ('downsample', 'expect_samples', 'isrolling', 'activeboard', 'selectedchannel', 'triggerlevel',
+                'triggerpos', 'downsamplezoom', 'min_x', 'max_x', 'fitwidthfraction', 'line_width',
+                'heatmap_smoothing_sigma', 'savgol_window_length', 'savgol_polyorder', 'math_channels_next_color_index')
+_FLOAT_KEYS = ('time_skew', 'min_x', 'max_x', 'fitwidthfraction', 'heatmap_smoothing_sigma')  # other numbers are whole
+_STRING_KEYS = ('channel_names', 'channel_colors')
+_BOOL_KEYS = ('getone', 'dodrawing', 'xy_mode', 'xy_window_visible', 'zoom_window_visible', 'show_reference',
+              'grid_visible', 'markers_visible', 'voltage_axis_visible', 'pan_and_zoom', 'peak_detect',
+              'channel_name_legend', 'zoom_window_crosshairs', 'cursors_visible', 'time_relative', 'snap_to_waveform',
+              'risetime_fit_lines', 'trigger_info', 'high_resolution', 'trig_stabilizer_enabled',
+              'extra_trig_stabilizer_enabled', 'oversampling_controls', 'pll_controls', 'auto_oversample_alignment',
+              'fir_correction_enabled', 'polynomial_filtering_enabled', 'polyphase_upsampling_enabled')  # and measure_*
+_DICT_KEYS = ('fft_enabled', 'reference_visible', 'math_reference_visible', 'peak_detect_per_channel',
+              'xy_window_geometry', 'zoom_window_geometry', 'zoom_roi_geometry')
+_LIST_KEYS = ('math_channels', 'custom_operations', 'active_measurements')
+
+
+def _number(value, whole):
+    """Return value if it is a number (as an int if whole is set), else None. (JSON true and false count as 1 and 0.)"""
+    if isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        if not whole:
+            return value
+        if value.is_integer():
+            return int(value)
+    return None
+
+
+def _valid(key, value):
+    """Return value as setting `key` needs it, or None if the setup file's value can't be used for it."""
+    if key in _STRING_KEYS:
+        return value if isinstance(value, str) else None
+    if key in _BOOL_KEYS or key.startswith('measure_'):
+        return bool(value) if isinstance(value, (bool, int)) else None
+    return _number(value, whole=key not in _FLOAT_KEYS)
+
+
+def _boards(first, last):
+    return f"board {first}" if first == last else f"boards {first}-{last}"
+
+
+def _fit_setup_to_scope(setup, main_window):
+    """Check a loaded setup and fit it to this scope, changing it in place, before any of it is applied.
+
+    A setup saved with another number of boards gets its per-board and per-channel lists fitted to the boards here
+    (saved values where they exist, the current ones for the rest), and leaves out what needs boards that aren't here.
+    Settings that older versions stored differently are converted, and values of the wrong type are dropped, so that
+    applying the setup does not fail part way. Returns notes for the user about what was changed.
+    """
+    s = main_window.state
+    nboard, nchanperboard = s.num_board, s.num_chan_per_board
+    nchan = nboard * nchanperboard
+    notes, ignored = [], []
+
+    # The number of boards the setup was saved with
+    saved_nboard = next((len(setup[k]) for k in _PER_BOARD_KEYS if isinstance(setup.get(k), list)), None)
+    resized = saved_nboard is not None and saved_nboard != nboard
+    if resized:
+        board_word = "board" if saved_nboard == 1 else "boards"
+        if saved_nboard < nboard:
+            notes.append(f"This setup was saved with {saved_nboard} {board_word} and this scope has {nboard}: "
+                         f"{_boards(saved_nboard, nboard - 1)} kept the current settings.")
+        else:
+            notes.append(f"This setup was saved with {saved_nboard} {board_word} and this scope has {nboard}: "
+                         f"the settings for {_boards(nboard, saved_nboard - 1)} were left out.")
+
+    current_lists = {'channel_visible': s.channel_enabled,
+                     'channel_colors': [pen.color().name() for pen in main_window.plot_manager.linepens]}
+    for key in list(setup):
+        value = setup[key]
+        if key in _PER_BOARD_KEYS or key in _PER_CHANNEL_KEYS:
+            current = current_lists[key] if key in current_lists else getattr(s, key)
+            if not isinstance(value, list):
+                value = [value] * len(current)  # one value for all, as older versions saved some of these
+            fitted = list(current)
+            for i, item in enumerate(value[:len(current)]):
+                item = _valid(key, item)
+                if item is None:
+                    if key not in ignored:
+                        ignored.append(key)
+                else:
+                    fitted[i] = item
+            setup[key] = fitted
+            continue
+        if key in _NUMBER_KEYS or key in _BOOL_KEYS or key.startswith('measure_'):
+            value = _valid(key, value)
+        elif key in _DICT_KEYS:
+            value = value if isinstance(value, dict) else None
+        elif key in _LIST_KEYS:
+            value = value if isinstance(value, list) else None
+        else:
+            continue  # not checked here
+        if value is None:
+            ignored.append(key)
+            del setup[key]
+        else:
+            setup[key] = value
+    if setup.get('expect_samples', 1) <= 0:
+        ignored.append('expect_samples')
+        del setup['expect_samples']
+
+    # Oversampling and interleaving use a pair of boards (an even board and the next), and set both of them
+    for key in ('dotwochannel', 'dooversample', 'dointerleaved'):
+        setup.setdefault(key, list(getattr(s, key)))
+    oversample, interleave = setup['dooversample'], setup['dointerleaved']
+    for board in range(0, nboard, 2):
+        if board + 1 < nboard:
+            oversample[board + 1] = oversample[board]
+            interleave[board] = interleave[board + 1] = bool(interleave[board] and oversample[board])
+        else:
+            if oversample[board]:
+                notes.append(f"Oversampling with board {board} was left out: its partner, board {board + 1}, "
+                             f"isn't connected.")
+                if 'toff' in setup:
+                    setup['toff'][board] = 100  # the default, as turning oversampling off in the GUI sets
+            oversample[board] = interleave[board] = False
+
+    # With another number of boards, keep just one board triggering by itself (as choosing a trigger source in the GUI
+    # does), the others following it: a board that was triggered by a board that isn't here would never trigger, and
+    # one that kept triggering by itself next to the saved trigger board would give events that don't belong together.
+    if resized:
+        ext = setup.setdefault('doexttrig', list(s.doexttrig))
+        sma = setup.setdefault('doextsmatrig', list(s.doextsmatrig))
+        self_triggered = [board for board in range(nboard) if not ext[board]]
+        if not self_triggered:
+            ext[0] = False  # (board 0 is never the second board of an oversampling pair)
+            self_triggered = [0]
+            notes.append("Board 0 now triggers by itself (the board that triggered it isn't connected).")
+        if len(self_triggered) > 1:
+            for board in self_triggered[1:]:
+                ext[board], sma[board] = True, False
+            others = ", ".join(str(board) for board in self_triggered[1:])
+            one = len(self_triggered) == 2
+            notes.append(f"{'Board' if one else 'Boards'} {others} now {'triggers' if one else 'trigger'} from board "
+                         f"{self_triggered[0]} (trigger \"Other boards\").")
+
+    # Active board and channel must exist (a channel 1 only on a two-channel board)
+    if 'activeboard' in setup:
+        setup['activeboard'] = min(max(setup['activeboard'], 0), nboard - 1)
+    if 'selectedchannel' in setup:
+        setup['selectedchannel'] = min(max(setup['selectedchannel'], 0), nchanperboard - 1)
+
+    # Settings for channels and boards that aren't here are left out
+    def channel_index(k):  # dicts keyed by channel have string keys in JSON
+        try:
+            k = int(k)
+        except (TypeError, ValueError):
+            return None
+        return k if 0 <= k < nchan else None
+    for key in ('peak_detect_per_channel', 'reference_visible'):
+        if key in setup:
+            setup[key] = {channel_index(k): bool(v) for k, v in setup[key].items()
+                          if channel_index(k) is not None and isinstance(v, (bool, int))}
+    if resized and saved_nboard < nboard and 'peak_detect_per_channel' in setup:
+        # the boards the setup doesn't cover keep their peak detect setting
+        for k, v in main_window.plot_manager.peak_detect_enabled.items():
+            if k >= saved_nboard * nchanperboard:
+                setup['peak_detect_per_channel'][k] = v
+    if 'fft_enabled' in setup:
+        setup['fft_enabled'] = {k: v for k, v in setup['fft_enabled'].items()
+                                if not (re.fullmatch(r'CH\d+', str(k)) and not 1 <= int(k[2:]) <= nchan)}
+    if 'active_measurements' in setup:
+        measurements = []
+        for m in setup['active_measurements']:
+            if not (isinstance(m, list) and len(m) == 2 and all(isinstance(x, str) for x in m)):
+                if 'active_measurements' not in ignored:
+                    ignored.append('active_measurements')
+                continue
+            on = re.fullmatch(r'B(\d+)(?: Ch(\d+))?', m[1])  # a channel ("B1 Ch0") or a board ("B1")
+            if on and (int(on.group(1)) >= nboard or int(on.group(2) or 0) >= nchanperboard):
+                continue
+            measurements.append(m)
+        setup['active_measurements'] = measurements
+    if 'math_channels' in setup:
+        math_channels = well_formed = [m for m in setup['math_channels']
+                                       if isinstance(m, dict) and isinstance(m.get('name'), str) and 'ch1' in m]
+        if len(well_formed) < len(setup['math_channels']):
+            ignored.append('math_channels')
+        def usable(source, names):  # a channel here, a reference, or another math channel that is kept
+            if source is None or isinstance(source, bool):
+                return source is None
+            if isinstance(source, int):
+                return 0 <= source < nchan
+            return isinstance(source, str) and (source.startswith("Ref") or source in names)
+        while True:
+            names = {m['name'] for m in math_channels}
+            kept = [m for m in math_channels if usable(m['ch1'], names) and usable(m.get('ch2'), names)]
+            if len(kept) == len(math_channels):
+                break
+            math_channels = kept
+        left_out = [m['name'] for m in well_formed if m not in math_channels]
+        if left_out:
+            notes.append(f"Math channels using channels this scope doesn't have were left out: {', '.join(left_out)}.")
+        setup['math_channels'] = math_channels
+    for key in ('xy_window_y_channel', 'xy_window_x_channel'):
+        if key in setup and not (isinstance(setup[key], str) or (type(setup[key]) is int and 0 <= setup[key] < nchan)):
+            del setup[key]
+    for key in ('xy_window_geometry', 'zoom_window_geometry', 'zoom_roi_geometry'):
+        if key in setup:
+            geometry = {k: _number(setup[key].get(k), whole=key != 'zoom_roi_geometry')
+                        for k in ('x', 'y', 'width', 'height')}
+            if None in geometry.values():
+                ignored.append(key)
+                del setup[key]
+            else:
+                setup[key] = geometry
+
+    if ignored:
+        notes.append(f"Invalid values in the file were ignored for: {', '.join(ignored)}.")
+    return notes
+
+
+def _apply_setup(main_window, setup):
+    """Restore the state, the UI and the boards from a setup that _fit_setup_to_scope() has fitted to this scope."""
     s = main_window.state
 
     # Board mode settings - LOAD THESE FIRST before other settings
     # These affect which channels are available and how the hardware is configured
+    was_oversampling = list(s.dooversample)
     if 'dotwochannel' in setup:
         s.dotwochannel = setup['dotwochannel']
     if 'dooversample' in setup:
@@ -277,6 +554,9 @@ def load_setup(main_window):
             # Set external trigger for second board in oversampling pair
             s.doexttrig[board_idx + 1] = True
             main_window.controller.set_exttrig(board_idx + 1, True)
+        elif was_oversampling[board_idx] and board_idx % 2 == 0:
+            # setupboard() doesn't reset the clock splitter, so turn oversampling off explicitly
+            main_window.controller.set_oversampling(board_idx, False)
 
         # Update channel enabled states for interleaved mode
         if s.dointerleaved[board_idx] and board_idx % 2 == 0:
@@ -344,6 +624,8 @@ def load_setup(main_window):
         main_window.ui.trigger_holdoff_box.setValue(s.trigger_holdoff[s.activeboard])
     if 'doexttrig' in setup:
         s.doexttrig = setup['doexttrig']
+        # Boards on external trigger must not roll, and set_rolling() above went by the trigger sources from before
+        main_window.controller.set_rolling(s.isrolling)
     if 'doextsmatrig' in setup:
         s.doextsmatrig = setup['doextsmatrig']
 
@@ -373,13 +655,8 @@ def load_setup(main_window):
     if 'tad' in setup:
         s.tad = setup['tad']
     if 'toff' in setup:
-        # Handle backward compatibility: old settings have single value, new settings have per-board list
-        loaded_toff = setup['toff']
-        if isinstance(loaded_toff, list):
-            s.toff = loaded_toff
-        else:
-            # Old single-value format: apply to all boards
-            s.toff = [loaded_toff] * s.num_board
+        # (a single value in old setup files: _fit_setup_to_scope() made it per-board, like the other such settings)
+        s.toff = setup['toff']
         main_window.ui.ToffBox.setValue(s.toff[s.activeboard])
     if 'auxoutval' in setup:
         s.auxoutval = setup['auxoutval']
@@ -398,19 +675,11 @@ def load_setup(main_window):
     # Note: xy_mode and XY window restoration moved to after display updates
     # so that channel lists are properly populated based on loaded board modes
 
-    # Processing settings
+    # Processing settings (doresamp and saved_doresamp are per-channel lists here, also from old single-value files)
     if 'saved_doresamp' in setup:
-        loaded_saved_doresamp = setup['saved_doresamp']
-        # Handle backward compatibility: convert scalar to array
-        if isinstance(loaded_saved_doresamp, (int, float)):
-            s.saved_doresamp = [int(loaded_saved_doresamp)] * (s.num_board * s.num_chan_per_board)
-        else:
-            s.saved_doresamp = loaded_saved_doresamp
+        s.saved_doresamp = setup['saved_doresamp']
     if 'doresamp' in setup:
         loaded_doresamp = setup['doresamp']
-        # Handle backward compatibility: convert scalar to array
-        if isinstance(loaded_doresamp, (int, float)):
-            loaded_doresamp = [int(loaded_doresamp)] * (s.num_board * s.num_chan_per_board)
 
         # If downsample >= 0, force doresamp to 0 and save the loaded value
         if s.downsample >= 0:
@@ -426,8 +695,8 @@ def load_setup(main_window):
     if 'fft_enabled' in setup:
         s.fft_enabled = setup['fft_enabled']
     if 'reference_visible' in setup:
-        # Convert string keys to integers
-        main_window.reference_visible = {int(k): v for k, v in setup['reference_visible'].items()}
+        # Convert string keys to integers (channels the setup doesn't have keep their current setting)
+        main_window.reference_visible.update({int(k): v for k, v in setup['reference_visible'].items()})
     if 'math_reference_visible' in setup:
         main_window.math_reference_visible = setup['math_reference_visible']
     if 'show_reference' in setup:
@@ -438,37 +707,15 @@ def load_setup(main_window):
         main_window.state.line_width = setup['line_width']
         main_window.ui.linewidthBox.setValue(setup['line_width'])
 
-    # Load per-channel persistence settings
+    # Load per-channel persistence settings (per-channel lists here, also from old single-value files)
     if 'persist_time' in setup:
         main_window.state.persist_time = setup['persist_time']
     if 'persist_lines_enabled' in setup:
-        persist_lines = setup['persist_lines_enabled']
-        # Handle both old (bool) and new (list) formats
-        if isinstance(persist_lines, bool):
-            # Old format: single bool, apply to all channels
-            main_window.state.persist_lines_enabled = [persist_lines] * len(main_window.state.persist_lines_enabled)
-        else:
-            # New format: per-channel list
-            main_window.state.persist_lines_enabled = persist_lines
+        main_window.state.persist_lines_enabled = setup['persist_lines_enabled']
     if 'persist_avg_enabled' in setup:
-        persist_avg = setup['persist_avg_enabled']
-        # Handle both old (bool) and new (list) formats
-        if isinstance(persist_avg, bool):
-            # Old format: single bool, apply to all channels
-            main_window.state.persist_avg_enabled = [persist_avg] * len(main_window.state.persist_avg_enabled)
-        else:
-            # New format: per-channel list
-            main_window.state.persist_avg_enabled = persist_avg
-
+        main_window.state.persist_avg_enabled = setup['persist_avg_enabled']
     if 'persist_heatmap_enabled' in setup:
-        persist_heatmap = setup['persist_heatmap_enabled']
-        # Handle both old (bool) and new (list) formats
-        if isinstance(persist_heatmap, bool):
-            # Old format: single bool, apply to all channels
-            main_window.state.persist_heatmap_enabled = [persist_heatmap] * len(main_window.state.persist_heatmap_enabled)
-        else:
-            # New format: per-channel list
-            main_window.state.persist_heatmap_enabled = persist_heatmap
+        main_window.state.persist_heatmap_enabled = setup['persist_heatmap_enabled']
 
     if 'heatmap_smoothing_sigma' in setup:
         main_window.plot_manager.heatmap_manager.heatmap_smoothing_sigma = setup['heatmap_smoothing_sigma']
@@ -639,12 +886,8 @@ def load_setup(main_window):
         s.extra_trig_stabilizer_enabled = setup['extra_trig_stabilizer_enabled']
         main_window.ui.actionToggle_extra_trig_stabilizer.setChecked(s.extra_trig_stabilizer_enabled)
     if 'pulse_stabilizer_enabled' in setup:
-        loaded_pulse_stabilizer = setup['pulse_stabilizer_enabled']
-        # Handle backward compatibility: convert scalar to array
-        if isinstance(loaded_pulse_stabilizer, bool):
-            s.pulse_stabilizer_enabled = [loaded_pulse_stabilizer] * s.num_board
-        else:
-            s.pulse_stabilizer_enabled = loaded_pulse_stabilizer
+        # (a single value in old setup files: _fit_setup_to_scope() made it per-board)
+        s.pulse_stabilizer_enabled = setup['pulse_stabilizer_enabled']
         main_window.ui.actionPulse_stabilizer.setChecked(s.pulse_stabilizer_enabled[s.activeboard])
     if 'oversampling_controls' in setup:
         main_window.ui.actionOversampling_controls.setChecked(setup['oversampling_controls'])
@@ -681,13 +924,23 @@ def load_setup(main_window):
     if 'polyphase_upsampling_enabled' in setup:
         s.polyphase_upsampling_enabled = setup['polyphase_upsampling_enabled']
 
-    # Active board/channel (restore last to trigger UI updates)
+    # Active board/channel (restored last; select_channel() below updates the UI for them)
     if 'activeboard' in setup:
         s.activeboard = setup['activeboard']
-        main_window.ui.boardBox.setCurrentIndex(s.activeboard)
     if 'selectedchannel' in setup:
         s.selectedchannel = setup['selectedchannel']
-        main_window.ui.chanBox.setCurrentIndex(s.selectedchannel)
+    if not s.dotwochannel[s.activeboard]:
+        s.selectedchannel = 0  # only a two-channel board has a channel 1
+    # Set the selectors without their signals, chanBox after _update_channel_mode_ui() gave it the channels of the
+    # active board's mode: an index a combo box doesn't have selects -1, which select_channel() would take as the board
+    # or channel (and a -1 index silently picks the last board's or channel's settings)
+    main_window.ui.boardBox.blockSignals(True)
+    main_window.ui.boardBox.setCurrentIndex(s.activeboard)
+    main_window.ui.boardBox.blockSignals(False)
+    main_window._update_channel_mode_ui()
+    main_window.ui.chanBox.blockSignals(True)
+    main_window.ui.chanBox.setCurrentIndex(s.selectedchannel)
+    main_window.ui.chanBox.blockSignals(False)
 
     # Recalculate VperD for all channels based on loaded gain values
     # This MUST be done before syncing to hardware because offset calculation depends on VperD
@@ -837,10 +1090,3 @@ def load_setup(main_window):
         main_window.ui.actionZoom_window.setChecked(True)
         # Emit initial zoom region to update the zoom window's view range
         main_window.plot_manager.on_zoom_roi_changed()
-
-    # Resume acquisition if it was running
-    if not was_paused:
-        main_window.dostartstop()
-
-    print(f"Setup loaded from {filename}")
-    QMessageBox.information(main_window, "Load Complete", f"Setup loaded from:\n{filename}")

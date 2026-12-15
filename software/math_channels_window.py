@@ -1,7 +1,11 @@
 # math_channels_window.py
 """Window for creating and managing math channel operations."""
 
+import ast
+import functools
 import sys
+import types
+import warnings
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QComboBox,
                              QPushButton, QListWidget, QLabel, QGroupBox, QColorDialog, QListWidgetItem, QCheckBox,
                              QDialog, QLineEdit, QTextEdit, QDialogButtonBox, QMessageBox, QDoubleSpinBox, QSpinBox)
@@ -9,6 +13,94 @@ from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QPixmap, QIcon
 import numpy as np
 from scipy import signal, interpolate
+
+
+# --- Custom operation expressions ---
+# Custom expressions come from the user, but also from setup files, which get shared. Python's eval
+# can't be truly sandboxed, so this only narrows what an expression can reach: no builtins beyond
+# a few harmless ones, no dunder or private names, and a copy of numpy's public functions without
+# its submodules (several of those, e.g. np.f2py, np.ma.core, np.ctypeslib, lead on to os,
+# subprocess or ctypes) and without the functions that read or write files.
+_NUMPY_EXCLUDED = {'load', 'save', 'savez', 'savez_compressed', 'savetxt', 'loadtxt', 'genfromtxt',
+                   'fromfile', 'fromregex', 'memmap', 'test'}
+# ndarray methods that write files
+_BLOCKED_ATTRIBUTES = {'tofile', 'dump'}
+_SAFE_BUILTINS = {'abs': abs, 'min': min, 'max': max, 'len': len, 'round': round, 'sum': sum,
+                  'pow': pow, 'float': float, 'int': int, 'range': range}
+
+
+def _public_namespace(module, exclude=()):
+    """Copy a module's public non-module attributes into a plain namespace object."""
+    return types.SimpleNamespace(**{
+        name: value for name, value in vars(module).items()
+        if not name.startswith('_') and name not in exclude and not isinstance(value, types.ModuleType)})
+
+
+_expression_numpy = None
+
+
+def _get_expression_numpy():
+    """The numpy stand-in that custom expressions see as np (built on first use)."""
+    global _expression_numpy
+    if _expression_numpy is None:
+        ns = _public_namespace(np, _NUMPY_EXCLUDED)
+        ns.fft = _public_namespace(np.fft)
+        ns.linalg = _public_namespace(np.linalg)
+        ns.random = _public_namespace(np.random)
+        _expression_numpy = ns
+    return _expression_numpy
+
+
+@functools.lru_cache(maxsize=64)
+def compile_custom_expression(expression):
+    """Check a custom operation expression and compile it.
+
+    Raises ValueError with a message for the user if the expression is malformed or uses
+    names it may not use.
+    """
+    if '__' in expression:
+        raise ValueError("double-underscore names are not allowed")
+    try:
+        tree = ast.parse(expression.strip(), mode='eval')
+    except SyntaxError as e:
+        raise ValueError(f"syntax error: {e.msg}") from None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and (node.attr.startswith('_') or node.attr in _BLOCKED_ATTRIBUTES):
+            raise ValueError(f"'.{node.attr}' is not allowed")
+    return compile(tree, '<custom operation>', 'eval')
+
+
+def evaluate_custom_expression(code, A, B=None):
+    """Evaluate a compiled custom expression with only numpy and the channel data in scope."""
+    namespace = {'__builtins__': _SAFE_BUILTINS, 'np': _get_expression_numpy(), 'A': A}
+    namespace['numpy'] = namespace['np']
+    if B is not None:
+        namespace['B'] = B
+    # A warning raised inside the expression (e.g. numpy's "invalid value in sqrt") is attributed
+    # to the expression's frame, and displaying it fails with KeyError '__import__' because those
+    # builtins are stripped. NaN and inf results are expected here anyway (drawn as gaps).
+    with np.errstate(all='ignore'), warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        return eval(code, namespace)
+
+
+def custom_result_to_samples(result, num_samples):
+    """Turn a custom expression's result into one float per sample, or raise ValueError.
+
+    The result has to line up with the time axis, or the plot, resampling and FFT code fail on it.
+    """
+    y = np.asarray(result)
+    if y.dtype.kind == 'c':
+        raise ValueError("result is complex; wrap the expression in np.abs() or np.real()")
+    if y.dtype.kind not in 'biuf':
+        raise ValueError(f"result is not numeric (got {type(result).__name__})")
+    if y.size == 1:
+        # A single value, like the RMS example in the dialog, is drawn as a flat line
+        return np.full(num_samples, float(y.reshape(-1)[0]))
+    if y.shape != (num_samples,):
+        raise ValueError(f"result has shape {y.shape}; it must be a single value or "
+                         f"{num_samples} samples, like A")
+    return y.astype(float, copy=False)
 
 
 class RefreshingComboBox(QComboBox):
@@ -396,9 +488,10 @@ class CustomOperationDialog(QDialog):
 
         # Help text
         help_text = QLabel(
-            "Available functions: np (NumPy), all NumPy functions\n"
+            "Available functions: np (NumPy functions, plus np.fft, np.linalg and np.random)\n"
             "For single-channel ops, only use 'A'\n"
-            "For two-channel ops, use both 'A' and 'B'"
+            "For two-channel ops, use both 'A' and 'B'\n"
+            "The result must have one value per sample of A, or be a single value (drawn as a flat line)"
         )
         help_text.setWordWrap(True)
         help_text.setStyleSheet("color: gray; font-size: 9pt;")
@@ -428,6 +521,19 @@ class CustomOperationDialog(QDialog):
         # Check if expression contains 'A'
         if 'A' not in expression:
             QMessageBox.warning(self, "Invalid Input", "Expression must contain 'A' for channel A.")
+            return
+
+        # Try the expression on test waveforms now, so a mistake shows up here rather than as a
+        # flat channel and a console message once acquisition is running
+        num_samples = 1000
+        t = np.linspace(0, 20, num_samples)
+        test_b = np.cos(t) if 'B' in expression else None
+        try:
+            code = compile_custom_expression(expression)
+            result = evaluate_custom_expression(code, np.sin(t), test_b)
+            custom_result_to_samples(result, num_samples)
+        except Exception as e:
+            QMessageBox.warning(self, "Invalid Expression", f"The expression can't be used:\n\n{e}")
             return
 
         self.accept()
@@ -471,6 +577,10 @@ class MathChannelsWindow(QWidget):
         # Storage for running min/max tracking
         # Dictionary: {math_channel_name: {'min': array, 'max': array}}
         self.running_minmax = {}
+
+        # Last error reported for each math channel, so a failing channel prints once rather than
+        # on every frame: {math_channel_name: message}
+        self.math_errors = {}
 
         self.setWindowTitle("Math Channels")
         self.setGeometry(100, 100, 400, 500)
@@ -1433,6 +1543,9 @@ class MathChannelsWindow(QWidget):
         # Reset running min/max tracking for this channel
         self.running_minmax[math_name] = None
 
+        # The new definition gets a fresh chance to report its own errors
+        self._clear_math_error(math_name)
+
         # Update the list display
         ch_a_text = self.get_channel_display_name(ch_a)
         if self.is_two_channel_operation(op):
@@ -1484,9 +1597,24 @@ class MathChannelsWindow(QWidget):
     def remove_math_channel(self):
         """Remove the selected math channel from the list."""
         current_row = self.math_list.currentRow()
-        if current_row >= 0:
-            # Check if the removed channel is being used for measurements or FFT
+        if 0 <= current_row < len(self.math_channels):
             removed_channel_name = self.math_channels[current_row]['name']
+
+            # Refuse to remove a channel that other math channels are built on: they'd be left
+            # pointing at a name that the renumbering below gives to a different channel (or to
+            # themselves), like removing a custom operation that is in use
+            dependents = [m['name'] for m in self.math_channels
+                          if removed_channel_name in (m['ch1'], m.get('ch2'))]
+            if dependents:
+                QMessageBox.warning(self, "Math Channel In Use",
+                                    f"Cannot remove {removed_channel_name} because it's used by: {', '.join(dependents)}\n\n"
+                                    "Please remove or update those math channels first.")
+                return
+
+            # Channel names change below, so forget errors reported under the old names
+            self.math_errors.clear()
+
+            # Check if the removed channel is being used for measurements or FFT
             was_used_for_measurements = (self.main_window.measurements.selected_math_channel == removed_channel_name)
             was_used_for_fft = self.math_channels[current_row].get('fft_enabled', False)
 
@@ -1587,6 +1715,7 @@ class MathChannelsWindow(QWidget):
         # Clear all data
         self.math_channels.clear()
         self.running_minmax.clear()
+        self.math_errors.clear()
         self.math_list.clear()
 
         # If a math channel was being used for measurements, switch back to active channel
@@ -1770,6 +1899,44 @@ class MathChannelsWindow(QWidget):
         name_to_def = {math_def['name']: math_def for math_def in self.math_channels}
         return [name_to_def[name] for name in sorted_names]
 
+    def _flag_math_list_item(self, math_name, message):
+        """Mark a math channel's list entry red with the error as its tooltip (message None unmarks it)."""
+        row = next((i for i, m in enumerate(self.math_channels) if m['name'] == math_name), -1)
+        item = self.math_list.item(row) if row >= 0 else None
+        if item is None or item.toolTip() == (message or ""):
+            return
+        item.setToolTip(message or "")
+        if message:
+            item.setForeground(QColor('red'))
+        else:
+            item.setData(Qt.ForegroundRole, None)
+
+    def _report_math_error(self, math_name, message):
+        """Report a math channel's error once rather than on every frame."""
+        if self.math_errors.get(math_name) != message:
+            self.math_errors[math_name] = message
+            print(f"Math channel {math_name}: {message}")
+        # The list may have been rebuilt (e.g. by loading a setup) since the error was first seen
+        self._flag_math_list_item(math_name, message)
+
+    def _clear_math_error(self, math_name):
+        """Forget a math channel's error once it computes cleanly again."""
+        if self.math_errors.pop(math_name, None) is not None:
+            self._flag_math_list_item(math_name, None)
+
+    def _evaluate_custom_operation(self, math_name, custom_op, y1, y2=None):
+        """Evaluate a custom operation and return one value per sample of y1.
+
+        Returns (y, ok). On failure the error is reported and the channel reads zero.
+        """
+        try:
+            code = compile_custom_expression(custom_op['expression'])
+            result = evaluate_custom_expression(code, y1, y2)
+            return custom_result_to_samples(result, len(y1)), True
+        except Exception as e:
+            self._report_math_error(math_name, f"custom operation '{custom_op['name']}' failed: {e}")
+            return np.zeros_like(y1), False
+
     def calculate_math_channels(self, xy_data_array):
         """Calculate all math channels based on current data.
 
@@ -1807,9 +1974,13 @@ class MathChannelsWindow(QWidget):
                         else:
                             # No data available yet, return empty results
                             return results
-                else:
+                elif ch1_idx in results:
                     # It's a math channel - get from results
                     x1, y1 = results[ch1_idx]
+                else:
+                    # The source math channel has no result this frame (e.g. its own input went
+                    # away when interleaving was turned on), so neither does this one
+                    continue
             else:
                 # It's a regular channel
                 # Check if data is available
@@ -1820,6 +1991,7 @@ class MathChannelsWindow(QWidget):
                     return results
 
             # Perform the operation
+            ok = True  # cleared by a custom operation that failed and reported it
             try:
                 if self.is_two_channel_operation(operation):
                     # Two-channel operations
@@ -1844,9 +2016,12 @@ class MathChannelsWindow(QWidget):
                                 else:
                                     # No data available yet, skip this math channel
                                     continue
-                        else:
+                        elif ch2_idx in results:
                             # It's a math channel - get from results
                             x2, y2 = results[ch2_idx]
+                        else:
+                            # The source math channel has no result this frame, so skip this one
+                            continue
                     else:
                         # It's a regular channel
                         # Check if data is available
@@ -1889,13 +2064,8 @@ class MathChannelsWindow(QWidget):
                         # Check if it's a custom two-channel operation
                         custom_op = next((op for op in self.custom_operations if op['name'] == operation), None)
                         if custom_op and custom_op['is_two_channel']:
-                            try:
-                                # Evaluate custom expression with A=y1, B=y2
-                                A, B = y1, y2  # noqa: F841
-                                y_result = eval(custom_op['expression'])
-                            except Exception as e:
-                                print(f"Error evaluating custom operation '{operation}': {e}")
-                                y_result = np.zeros_like(y1)
+                            # Evaluate custom expression with A=y1, B=y2
+                            y_result, ok = self._evaluate_custom_operation(math_def['name'], custom_op, y1, y2)
                         else:
                             y_result = np.zeros_like(y1)
                 else:
@@ -1958,7 +2128,8 @@ class MathChannelsWindow(QWidget):
                         # Running minimum - track minimum value seen at each time point
                         math_name = math_def['name']
                         # Check if we need to reset (first time, or array size changed due to doresamp)
-                        if (self.running_minmax[math_name] is None or
+                        # (.get: channels restored from a setup file have no entry yet)
+                        if (self.running_minmax.get(math_name) is None or
                             len(self.running_minmax[math_name]['min']) != len(y1)):
                             # Initialize/reinitialize with current data
                             self.running_minmax[math_name] = {'min': y1.copy(), 'max': y1.copy()}
@@ -1973,7 +2144,7 @@ class MathChannelsWindow(QWidget):
                         # Running maximum - track maximum value seen at each time point
                         math_name = math_def['name']
                         # Check if we need to reset (first time, or array size changed due to doresamp)
-                        if (self.running_minmax[math_name] is None or
+                        if (self.running_minmax.get(math_name) is None or
                             len(self.running_minmax[math_name]['max']) != len(y1)):
                             # Initialize/reinitialize with current data
                             self.running_minmax[math_name] = {'min': y1.copy(), 'max': y1.copy()}
@@ -2007,19 +2178,16 @@ class MathChannelsWindow(QWidget):
                         # Check if it's a custom single-channel operation
                         custom_op = next((op for op in self.custom_operations if op['name'] == operation), None)
                         if custom_op and not custom_op['is_two_channel']:
-                            try:
-                                # Evaluate custom expression with A=y1
-                                A = y1  # noqa: F841
-                                y_result = eval(custom_op['expression'])
-                            except Exception as e:
-                                print(f"Error evaluating custom operation '{operation}': {e}")
-                                y_result = np.zeros_like(y1)
+                            # Evaluate custom expression with A=y1
+                            y_result, ok = self._evaluate_custom_operation(math_def['name'], custom_op, y1)
                         else:
                             y_result = np.zeros_like(y1)
 
                 results[math_def['name']] = (x_result, y_result)
+                if ok:
+                    self._clear_math_error(math_def['name'])
             except Exception as e:
-                print(f"Error calculating {math_def['name']}: {e}")
+                self._report_math_error(math_def['name'], f"error calculating: {e}")
                 results[math_def['name']] = (x1.copy(), np.zeros_like(y1))
 
         return results
