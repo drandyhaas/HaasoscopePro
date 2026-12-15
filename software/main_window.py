@@ -1243,14 +1243,22 @@ class MainWindow(TemplateBaseClass):
             if done:
                 # Done collecting, apply calibration
                 self.autocalib_collector.apply_calibration()
-                s.dodrawing = self.autocalib_collector.was_drawing
-                self.autocalib_collector = None
+                self.end_autocalibration()
                 if self.ui.actionAuto_oversample_alignment.isChecked():
-                    self.ui.interleavedCheck.setChecked(True)
+                    self.set_interleaved(cal_board, True)  # (the pair calibrated, not the active board's)
             elif done is None:
                 print("Autocalibration failed to find edges in the data.")
-                s.dodrawing = self.autocalib_collector.was_drawing
-                self.autocalib_collector = None
+                self.end_autocalibration()
+
+    def end_autocalibration(self):
+        """Ends the running autocalibration (done, failed or stopped): restores drawing, and starts the next one asked
+        for meanwhile (see calibration.autocalibration)."""
+        collector = self.autocalib_collector
+        if collector.was_drawing is not None:  # (it turned drawing off on its first event)
+            self.state.dodrawing = collector.was_drawing
+        self.autocalib_collector = None
+        for board in collector.pending:
+            if self.state.dooversample[board]: autocalibration(self, board=board)
 
     def update_plot_data(self):
         s = self.state
@@ -3623,6 +3631,11 @@ class MainWindow(TemplateBaseClass):
             if self.ui.actionAuto_oversample_alignment.isChecked():
                 autocalibration(self)
         else:
+            # Stop an autocalibration of this pair: it would go on with boards that no longer oversample
+            if getattr(self, 'autocalib_collector', None) is not None and self.autocalib_collector.board == board:
+                print("Autocalibration stopped: oversampling was turned off")
+                self.end_autocalibration()
+            s.triggerautocalibration[board] = False
             self.ui.interleavedCheck.setEnabled(False)
             self.ui.interleavedCheck.setChecked(False)
             self.ui.twochanCheck.setEnabled(True)
@@ -3653,8 +3666,15 @@ class MainWindow(TemplateBaseClass):
         self.update_fir_checkbox_state()
 
     def interleave_changed(self, checked):
+        self.set_interleaved(self.state.activeboard, checked)
+
+    def set_interleaved(self, board, checked):
+        """Turns interleaving on or off for the oversampling pair of the (even) board."""
         s = self.state
-        board = s.activeboard
+        if (s.activeboard // 2) * 2 == board:  # show it (when not called by the checkbox itself)
+            self.ui.interleavedCheck.blockSignals(True)
+            self.ui.interleavedCheck.setChecked(bool(checked))
+            self.ui.interleavedCheck.blockSignals(False)
         s.dointerleaved[board] = bool(checked)
         s.dointerleaved[board + 1] = bool(checked)
 

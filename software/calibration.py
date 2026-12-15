@@ -23,6 +23,7 @@ class AutocalibrationCollector:
         self.sample_spacing = 1.0
         self.TAD_PER_HALF_SAMPLE = 1.0 # to change unit from TAD to time (ns)
         self.was_drawing = None
+        self.pending = []  # even boards of the pairs to calibrate next (asked for while this one runs)
 
     def collect_event_data(self):
         """Called by update_plot_loop to collect data from the current event."""
@@ -141,6 +142,16 @@ def autocalibration(main_window, num_events=100, board=None):
     if board % 2 == 1 or board + 1 >= s.num_board or not s.dooversample[board]:
         print("Error: Please select the even-numbered board of an oversampling pair (e.g., 0, 2) to calibrate.")
         s.triggerautocalibration[board] = False  # (don't retry every event)
+        return
+
+    running = getattr(main_window, 'autocalib_collector', None)
+    if running is not None:
+        # One at a time: they share the event loop and the drawing setting (which the second would remember as off).
+        # Start this one when the running one is done (MainWindow.end_autocalibration).
+        if board != running.board and board not in running.pending:
+            print(f"Autocalibration of boards {board} and {board + 1} will start when that of boards {running.board} "
+                  f"and {running.board + 1} is done")
+            running.pending.append(board)
         return
 
     print(f"Starting autocalibration: averaging over {num_events} events...")
