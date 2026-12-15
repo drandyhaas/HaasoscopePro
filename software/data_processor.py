@@ -562,11 +562,14 @@ class DataProcessor:
         window = np.hanning(n)
         windowed_data = y_data * window
 
-        # Compensate for window's amplitude reduction (Hann window reduces amplitude by ~0.5)
+        # Scale to the peak amplitude of each sine component, in the units of y_data (divisions): x2 to make up for the
+        # Hann window's average of 0.5, and x2 because only the positive frequencies are kept (a sine's amplitude is
+        # split equally between +f and -f)
         window_correction = 2.0
+        one_sided = 2.0
 
         freq = (k / uspersample)[list(range(n // 2))] / n
-        Y = np.fft.fft(windowed_data)[list(range(n // 2))] / n * window_correction
+        Y = np.fft.fft(windowed_data)[list(range(n // 2))] / n * window_correction * one_sided
         Y[0] = 1e-3  # Suppress DC for plotting
 
         return freq, abs(Y)
