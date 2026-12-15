@@ -5,7 +5,8 @@ from concurrent.futures import ThreadPoolExecutor
 from usbs import *
 from board import *
 from pyqtgraph.Qt import QtCore
-from utils import find_longest_zero_stretch
+from utils import find_longest_zero_stretch, oldbytes
+from usbs import version
 
 class HardwareControllerSignals(QtCore.QObject):
     critical_error_occurred = QtCore.pyqtSignal(str, str) # title, message
@@ -22,6 +23,8 @@ class HardwareController:
         # Thread pool for parallel board operations - use enough threads for all boards
         self.executor = ThreadPoolExecutor(max_workers=max(4, self.num_board * 2))
         self.got_exception = False
+        self.ext_board_wait = 0.2  # seconds to wait for ext trig boards to finish an event a self-triggering board has
+        self.missed_trigger_count = 0  # events an ext trig board didn't get
 
     def setup_all_boards(self):
         success = True
@@ -280,10 +283,18 @@ class HardwareController:
         self.usbs[board_idx].send(bytes([2, 20, trigger_delay, trigger_holdoff, 0,0,0,0]))
         self.usbs[board_idx].recv(4)
 
+    def mixed_channel_modes(self):
+        """True if some boards are in single-channel mode and others in two-channel mode."""
+        return len(set(bool(x) for x in self.state.dotwochannel)) > 1
+
     def tell_downsample(self, usb, ds, board, highres=1):
         state = self.state
         merging = 1
         if ds < 0: ds = 0
+        # At downsample 3, single-channel boards merge 8 samples and two-channel boards 10, so their RAM addresses
+        # cover different times and no time axis fits both. With both kinds of board in use, give every board the
+        # downsample 4 setting instead (merging 20 for both), so they keep a common time base.
+        if ds == 3 and self.mixed_channel_modes(): ds = 4
         if ds == 0:
             merging = 1
         elif ds == 1:
@@ -302,7 +313,8 @@ class HardwareController:
             ds, merging = ds - 4, 20
 
         state.downsamplemerging = merging
-        state.downsamplefactor = state.downsamplemerging * pow(2, ds)
+        state.downsamplemerging_board[board] = merging
+        state.downsamplefactor = state.downsamplemerging * pow(2, ds) # the same for all boards (see above)
 
         usb.send(bytes([9, ds, highres, state.downsamplemerging, 100, 100, 100, 100]))
         usb.recv(4)
@@ -359,63 +371,60 @@ class HardwareController:
 
         ready_event = [False] * self.num_board
 
-        # Process ext trig boards in parallel first using thread pool
         def process_board(board):
             try:
-                if self._get_channels(board):  # sends trigger info and checks for ready data
-                    ready_event[board] = True
-                    self._get_predata(board)  # gets downsamplemergingcounter and triggerphase
+                if self._get_channels(board):  # arms the board if it is idle, and checks for ready data
+                    ready_event[board] = self._get_predata(board)  # gets downsamplemergingcounter and triggerphase
             except:
                 print("Exception doing board pre-data!")
                 self.got_exception = True
 
-        futures = []
-        for board in range(self.num_board):
-            if state.doexttrig[board]:
-                futures.append(self.executor.submit(process_board, board))
+        def run_on_boards(func, boards):
+            """Runs func(board) for the given boards in parallel, and waits for all of them."""
+            for f in [self.executor.submit(func, board) for board in boards]:
+                f.result()
 
-        # Wait for all ext trig boards to complete
-        for f in futures:
-            f.result()
-
-        # Then process non-ext trig boards in parallel using thread pool
-        futures = []
-        for board in range(self.num_board):
-            if not state.doexttrig[board]:
-                futures.append(self.executor.submit(process_board, board))
-
-        # Wait for all non-ext trig boards to complete
-        for f in futures:
-            f.result()
+        # Poll (and so arm) the ext trig boards first, so they are listening before a self-triggering board can fire
+        ext_boards = [board for board in range(self.num_board) if state.doexttrig[board]]
+        run_on_boards(process_board, ext_boards)
+        run_on_boards(process_board, [board for board in range(self.num_board) if not state.doexttrig[board]])
 
         if not any(ready_event):
             return None, 0
 
+        # A trigger from a self-triggering board reaches the ext trig boards a few clocks later, so when we polled them
+        # just before, they may still have been finishing this same event. Poll them again until they are ready too, so
+        # that all boards' data from this trigger are read together. Otherwise this board's new event would be shown
+        # with the others' old ones (and theirs with its old one next time), and it would be re-armed before them, so it
+        # could fire again while they are not yet listening.
+        if any(ready_event[board] for board in range(self.num_board) if not state.doexttrig[board]):
+            waiting = [board for board in ext_boards if not ready_event[board]]
+            deadline = time.time() + self.ext_board_wait
+            while waiting and time.time() < deadline and not self.got_exception:
+                run_on_boards(process_board, waiting)
+                waiting = [board for board in waiting if not ready_event[board]]
+            if waiting:
+                self.missed_trigger_count += 1
+                if self.missed_trigger_count % 100 == 1:  # (don't flood the console if e.g. a sync cable is off)
+                    print(f"Board(s) {waiting} did not get this trigger ({self.missed_trigger_count} times so far)")
+
         # Get data from all ready boards in parallel using thread pool
-        thedata = [bytes([])] * self.num_board
+        thedata = [None] * self.num_board
 
         def get_board_data(board):
             try:
-                if ready_event[board]:
-                    data = self._get_data(self.usbs[board])  # gets the actual event data
-                    thedata[board] = data
+                thedata[board] = self._get_data(board)  # gets the actual event data (None if it failed)
             except:
                 print("Exception getting board data!")
                 self.got_exception = True
 
-        futures = []
-        for board in range(self.num_board):
-            futures.append(self.executor.submit(get_board_data, board))
-
-        # Wait for all data retrieval to complete
-        for f in futures:
-            f.result()
+        run_on_boards(get_board_data, [board for board in range(self.num_board) if ready_event[board]])
 
         # Build data_map and find noextboard (sequential to maintain order)
         data_map, total_len = {}, 0
         state.noextboard = -1
         for board in range(self.num_board):
-            if not ready_event[board]: continue
+            if not ready_event[board] or thedata[board] is None: continue
             data = thedata[board]
             data_map[board] = data
             total_len += len(data)
@@ -440,6 +449,10 @@ class HardwareController:
         self.usbs[board_idx].send(bytes([1, tt, is_two_channel + 2 * state.dooversample[board_idx], 99] +
                                        inttobytes(state.expect_samples + state.expect_samples_extra - state.triggerpos + 1)))
         triggercounter = self.usbs[board_idx].recv(4)
+        if len(triggercounter) < 4:
+            print(f"Board {board_idx}: short reply to the trigger status request")
+            self.resync(board_idx)
+            return False
 
         if triggercounter[0] == 251: # Event ready
             state.sample_triggered[board_idx] = triggercounter[1]
@@ -450,9 +463,14 @@ class HardwareController:
         state = self.state
         self.usbs[board_idx].send(bytes([2, 4, 100, 100, 100, 100, 100, 100]))
         res = self.usbs[board_idx].recv(4)
-        if state.downsamplemerging > 1:
+        if len(res) < 4:
+            print(f"Board {board_idx}: short reply to the trigger phase request")
+            self.resync(board_idx)
+            return False
+        merging = state.downsamplemerging_board[board_idx]
+        if merging > 1:
             state.downsamplemergingcounter[board_idx] = res[0]
-        if state.downsamplemergingcounter[board_idx] == state.downsamplemerging and not state.doexttrig[board_idx]:
+        if state.downsamplemergingcounter[board_idx] == merging and not state.doexttrig[board_idx]:
             state.downsamplemergingcounter[board_idx] = 0
         state.triggerphase[board_idx] = res[1]
 
@@ -479,7 +497,7 @@ class HardwareController:
                     state.lvds_calibration_results.append(error_msg)
                     state.doexttrigecho[echoboard] = False
                     self._finish_lvds_calibration()
-                    return  # Skip normal echo processing after timeout
+                    return True  # Skip normal echo processing after timeout (the event itself is fine)
 
             # Get the trigger delay measurement from firmware
             if echoboard > board_idx:
@@ -490,6 +508,10 @@ class HardwareController:
                 # Backward echo: use Command 2, Subcommand 13 (phase_diff_b)
                 self.usbs[board_idx].send(bytes([2, 13, 100, 100, 100, 100, 100, 100]))
                 res = self.usbs[board_idx].recv(4)
+            if len(res) < 4:
+                print(f"Board {board_idx}: short reply to the trigger delay request")
+                self.resync(board_idx)
+                return False
 
             # Check if phase measurements are consistent
             dont_demand_matching_lvdsphase = True
@@ -532,14 +554,36 @@ class HardwareController:
                     # Adjust both clklvds (0) and clklvdsout (1) to align trigger signals
                     self.do_phase(board_idx, plloutnum=0, updown=1, pllnum=0, quiet=True)
                     self.do_phase(board_idx, plloutnum=1, updown=1, pllnum=0, quiet=True)
+        return True
 
-    def _get_data(self, usb):
+    def _get_data(self, board_idx):
+        """Reads out the event of a board. Returns None (after resyncing) if not all of it arrived."""
+        usb = self.usbs[board_idx]
         expect_len = (self.state.expect_samples + self.state.expect_samples_extra) * 2 * 50
         usb.send(bytes([0, 99, 99, 99] + inttobytes(expect_len)))
         data = usb.recv(expect_len)
         if len(data) != expect_len:
-            print(f'*** expect_len ({expect_len}) and rx_len ({len(data)}) mismatch')
+            print(f'*** Board {board_idx}: expect_len ({expect_len}) and rx_len ({len(data)}) mismatch')
+            self.resync(board_idx)  # the rest may still arrive, and would be taken as the replies to later commands
+            return None
         return data
+
+    def resync(self, board_idx):
+        """
+        Recovers the command/reply stream of a board after a short or garbled reply: waits until the board has sent
+        whatever it still had, discards it, and checks that the board answers a command correctly again.
+        If it does not, sets got_exception, which stops acquisition with an error message.
+        """
+        usb = self.usbs[board_idx]
+        discarded = oldbytes(usb)  # reads until nothing arrives for the receive timeout (1 s)
+        # (firmware 32.3 and later also drop a partly received command after 0.5 s, so the next command is read whole)
+        ver = version(usb)
+        if ver != self.state.firmwareversion[board_idx]:
+            print(f"Board {board_idx}: no valid reply after resync (version {ver})")
+            self.got_exception = True
+            return False
+        print(f"Board {board_idx}: resynchronized the USB stream, discarded {discarded} bytes")
+        return True
 
     def use_ext_trigs(self):
         for board in range(1, self.num_board):
