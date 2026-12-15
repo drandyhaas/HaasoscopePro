@@ -1597,8 +1597,19 @@ class MathChannelsWindow(QWidget):
     def remove_math_channel(self):
         """Remove the selected math channel from the list."""
         current_row = self.math_list.currentRow()
-        if current_row >= 0:
+        if 0 <= current_row < len(self.math_channels):
             removed_channel_name = self.math_channels[current_row]['name']
+
+            # Refuse to remove a channel that other math channels are built on: they'd be left
+            # pointing at a name that the renumbering below gives to a different channel (or to
+            # themselves), like removing a custom operation that is in use
+            dependents = [m['name'] for m in self.math_channels
+                          if removed_channel_name in (m['ch1'], m.get('ch2'))]
+            if dependents:
+                QMessageBox.warning(self, "Math Channel In Use",
+                                    f"Cannot remove {removed_channel_name} because it's used by: {', '.join(dependents)}\n\n"
+                                    "Please remove or update those math channels first.")
+                return
 
             # Channel names change below, so forget errors reported under the old names
             self.math_errors.clear()
@@ -1963,9 +1974,13 @@ class MathChannelsWindow(QWidget):
                         else:
                             # No data available yet, return empty results
                             return results
-                else:
+                elif ch1_idx in results:
                     # It's a math channel - get from results
                     x1, y1 = results[ch1_idx]
+                else:
+                    # The source math channel has no result this frame (e.g. its own input went
+                    # away when interleaving was turned on), so neither does this one
+                    continue
             else:
                 # It's a regular channel
                 # Check if data is available
@@ -2001,9 +2016,12 @@ class MathChannelsWindow(QWidget):
                                 else:
                                     # No data available yet, skip this math channel
                                     continue
-                        else:
+                        elif ch2_idx in results:
                             # It's a math channel - get from results
                             x2, y2 = results[ch2_idx]
+                        else:
+                            # The source math channel has no result this frame, so skip this one
+                            continue
                     else:
                         # It's a regular channel
                         # Check if data is available
@@ -2110,7 +2128,8 @@ class MathChannelsWindow(QWidget):
                         # Running minimum - track minimum value seen at each time point
                         math_name = math_def['name']
                         # Check if we need to reset (first time, or array size changed due to doresamp)
-                        if (self.running_minmax[math_name] is None or
+                        # (.get: channels restored from a setup file have no entry yet)
+                        if (self.running_minmax.get(math_name) is None or
                             len(self.running_minmax[math_name]['min']) != len(y1)):
                             # Initialize/reinitialize with current data
                             self.running_minmax[math_name] = {'min': y1.copy(), 'max': y1.copy()}
@@ -2125,7 +2144,7 @@ class MathChannelsWindow(QWidget):
                         # Running maximum - track maximum value seen at each time point
                         math_name = math_def['name']
                         # Check if we need to reset (first time, or array size changed due to doresamp)
-                        if (self.running_minmax[math_name] is None or
+                        if (self.running_minmax.get(math_name) is None or
                             len(self.running_minmax[math_name]['max']) != len(y1)):
                             # Initialize/reinitialize with current data
                             self.running_minmax[math_name] = {'min': y1.copy(), 'max': y1.copy()}
