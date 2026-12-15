@@ -568,7 +568,7 @@ class DataProcessor:
         return freq, abs(Y)
 
     def calculate_measurements(self, x_data, y_data, vline, do_risetime_calc=False, use_edge_fit=True, channel_index=None,
-                               needs_freq=True, edge_from_data=False):
+                               needs_freq=True, edge_from_data=False, voltage_scale=None):
         """Calculates all requested measurements and returns fit results if requested.
 
         Args:
@@ -585,6 +585,8 @@ class DataProcessor:
             edge_from_data: For a math channel: find the rise/fall time's edge where the signal crosses its own mid level
                          nearest the trigger point, rather than the trigger threshold, in whichever direction it goes.
                          The result is called "Risetime" or "Falltime" after the direction of the edge measured.
+            voltage_scale: What to multiply y_data by for Mean, RMS, Max, Min and Vpp; by default 1000 times the
+                         channel's V/div, for mV. (A math channel's scale depends on its inputs and operation.)
         """
         if len(y_data) < 2: return {}, None
         state = self.state
@@ -593,7 +595,8 @@ class DataProcessor:
         if channel_index is None:
             channel_index = state.activexychannel
 
-        VperD = state.VperD[channel_index]
+        if voltage_scale is None:
+            voltage_scale = 1000 * state.VperD[channel_index]
         board_index = channel_index // state.num_chan_per_board
 
         # Calculate min/max once to avoid redundant computation
@@ -601,21 +604,29 @@ class DataProcessor:
         y_max = np.max(y_data)
 
         measurements = {
-            "Mean": 1000 * VperD * np.mean(y_data),
-            "RMS": 1000 * VperD * np.std(y_data),
-            "Max": 1000 * VperD * y_max,
-            "Min": 1000 * VperD * y_min,
-            "Vpp": 1000 * VperD * (y_max - y_min)
+            "Mean": voltage_scale * np.mean(y_data),
+            "RMS": voltage_scale * np.std(y_data),
+            "Max": voltage_scale * y_max,
+            "Min": voltage_scale * y_min,
+            "Vpp": voltage_scale * (y_max - y_min)
         }
 
         # Only calculate frequency if needed (expensive FFT operation)
         if needs_freq:
-            sampling_rate = (state.samplerate * 1e9) / state.downsamplefactor
-            if state.dotwochannel[board_index]: sampling_rate /= 2
-            # Account for interleaved mode - doubles the sample rate
-            if state.dointerleaved[board_index]: sampling_rate *= 2
-            # Account for resampling - if resampling is applied, it increases sample density and effective sampling rate
-            if state.doresamp[channel_index] > 1: sampling_rate *= state.doresamp[channel_index]
+            # The sample rate of the data as it is plotted, from its time axis: that takes in the board's mode, the
+            # resampling, and for a math channel those of the channel it comes from
+            sampling_rate = 0.0
+            if len(x_data) == len(y_data):
+                dx = (x_data[-1] - x_data[0]) / (len(x_data) - 1)
+                if np.isfinite(dx) and dx > 0:
+                    sampling_rate = 1e9 / (dx * state.nsunits)
+            if not sampling_rate > 0:
+                sampling_rate = (state.samplerate * 1e9) / state.downsamplefactor
+                if state.dotwochannel[board_index]: sampling_rate /= 2
+                # Account for interleaved mode - doubles the sample rate
+                if state.dointerleaved[board_index]: sampling_rate *= 2
+                # Account for resampling - if resampling is applied, it increases sample density and effective sampling rate
+                if state.doresamp[channel_index] > 1: sampling_rate *= state.doresamp[channel_index]
             found_freq = find_fundamental_frequency_scipy(y_data, sampling_rate)
             measurements["Freq"] = found_freq
         else:

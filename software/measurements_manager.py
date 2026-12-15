@@ -132,15 +132,51 @@ class MeasurementsManager:
             inputs.append(math_def.get('ch2'))
         sources = []
         for source in inputs:
-            if isinstance(source, str):
-                if source.startswith("Ref"):
-                    if source[3:].isdigit():
-                        sources.append(int(source[3:]))
-                else:
-                    sources.extend(self.math_channel_sources(source, _seen))
-            elif source is not None:
-                sources.append(int(source))
+            if isinstance(source, str) and not source.startswith("Ref"):
+                sources.extend(self.math_channel_sources(source, _seen))
+                continue
+            try:  # a channel, or a reference taken from one ("Ref2")
+                sources.append(int(source[3:] if isinstance(source, str) else source))
+            except (TypeError, ValueError):
+                pass
         return [c for c in sources if 0 <= c < len(self.state.VperD)]
+
+    # Math operations whose result is in the units of their inputs (volts, for channels), the others (Square, A*B,
+    # Integrate, custom ones...) giving something else
+    VOLTAGE_MATH_OPERATIONS = {'A-B', 'A+B', 'min(A,B)', 'max(A,B)', '-', '+', 'Invert', 'Abs', 'Envelope', 'Smooth',
+                               'Minimum', 'Maximum', 'AC Coupling', 'Time Shift', 'Low-pass', 'High-pass', 'Band-pass',
+                               'Band-stop'}
+
+    def math_channel_volts_per_div(self, math_name, _seen=None):
+        """The V/div that turns math channel math_name's values into volts: that of the channels it is calculated from,
+        if they all have the same one and every operation on the way keeps volts as volts. Otherwise (inputs at
+        different V/div, which two-channel math combines as divisions, or an operation like Square) None: its values
+        are then only meaningful in divisions."""
+        math_window = getattr(self.main_window, 'math_window', None)
+        if math_window is None:
+            return None
+        if _seen is None:
+            _seen = set()
+        if math_name in _seen:
+            return None
+        _seen.add(math_name)
+        math_def = next((m for m in math_window.math_channels if m['name'] == math_name), None)
+        if math_def is None or math_def['operation'] not in self.VOLTAGE_MATH_OPERATIONS:
+            return None
+        inputs = [math_def['ch1']]
+        if math_window.is_two_channel_operation(math_def['operation']):
+            inputs.append(math_def.get('ch2'))
+        scales = set()
+        for source in inputs:
+            if isinstance(source, str) and not source.startswith("Ref"):
+                scales.add(self.math_channel_volts_per_div(source, set(_seen)))
+                continue
+            try:  # a channel, or a reference taken from one ("Ref2")
+                index = int(source[3:] if isinstance(source, str) else source)
+            except (TypeError, ValueError):
+                index = -1
+            scales.add(self.state.VperD[index] if 0 <= index < len(self.state.VperD) else None)
+        return scales.pop() if len(scales) == 1 else None
 
     def measured_channel_index(self, channel_key):
         """The index of the regular channel whose board's settings (trigger edge and threshold) apply to the
@@ -674,6 +710,7 @@ class MeasurementsManager:
         # Cache to store calculated measurements per channel (to avoid recalculating)
         channel_measurements_cache = {}
         channel_fit_results_cache = {}
+        channel_voltage_unit_cache = {}
 
         # Process each active measurement
         for measurement_key in list(self.active_measurements.keys()):
@@ -746,18 +783,30 @@ class MeasurementsManager:
                 is_math = channel_key.startswith("Math")
                 measurement_channel_index = self.measured_channel_index(channel_key) if is_math else channel_index
 
+                # Voltages in mV, with the channel's V/div; a math channel's with its inputs', or in divisions if
+                # its values aren't volts at one V/div (see math_channel_volts_per_div)
+                voltage_scale, voltage_unit = None, "mV"
+                if is_math:
+                    volts_per_div = self.math_channel_volts_per_div(channel_key)
+                    if volts_per_div is not None:
+                        voltage_scale = 1000 * volts_per_div
+                    else:
+                        voltage_scale, voltage_unit = 1.0, "div"
+
                 measurements, fit_results = self.processor.calculate_measurements(
                     x_data, y_data, vline_val,
                     do_risetime_calc=needs_risetime,
                     use_edge_fit=self.ui.actionEdge_fit_method.isChecked(),
                     channel_index=measurement_channel_index,
                     needs_freq=needs_freq,
-                    edge_from_data=is_math
+                    edge_from_data=is_math,
+                    voltage_scale=voltage_scale
                 )
 
                 # Cache results for this channel
                 channel_measurements_cache[channel_key] = measurements
                 channel_fit_results_cache[channel_key] = fit_results
+                channel_voltage_unit_cache[channel_key] = voltage_unit
 
                 # Cache fit_results if this is a risetime/falltime measurement for the active channel
                 if needs_risetime and channel_key == current_channel_key and fit_results is not None:
@@ -766,18 +815,19 @@ class MeasurementsManager:
                 # Reuse cached measurements for this channel
                 measurements = channel_measurements_cache[channel_key]
                 fit_results = channel_fit_results_cache.get(channel_key)
+            voltage_unit = channel_voltage_unit_cache[channel_key]
 
             # Set the measurement value based on type
             if measurement_name == "Mean":
-                _set_measurement(measurement_key, measurements.get('Mean', 0), "mV")
+                _set_measurement(measurement_key, measurements.get('Mean', 0), voltage_unit)
             elif measurement_name == "RMS":
-                _set_measurement(measurement_key, measurements.get('RMS', 0), "mV")
+                _set_measurement(measurement_key, measurements.get('RMS', 0), voltage_unit)
             elif measurement_name == "Min":
-                _set_measurement(measurement_key, measurements.get('Min', 0), "mV")
+                _set_measurement(measurement_key, measurements.get('Min', 0), voltage_unit)
             elif measurement_name == "Max":
-                _set_measurement(measurement_key, measurements.get('Max', 0), "mV")
+                _set_measurement(measurement_key, measurements.get('Max', 0), voltage_unit)
             elif measurement_name == "Vpp":
-                _set_measurement(measurement_key, measurements.get('Vpp', 0), "mV")
+                _set_measurement(measurement_key, measurements.get('Vpp', 0), voltage_unit)
             elif measurement_name == "Freq":
                 freq = measurements.get('Freq', 0)
                 freq, unit = format_freq(freq, "Hz", False)
