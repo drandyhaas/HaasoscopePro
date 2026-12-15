@@ -1282,20 +1282,20 @@ class MathChannelsWindow(QWidget):
             }
             btype = btype_map[filter_type]
 
-            # Design the filter based on filter design type
-            if 'Butterworth' in filter_design:
-                b, a = signal.butter(filter_order, wn, btype=btype)
-            elif 'Chebyshev' in filter_design:
+            # Design the filter based on filter design type, as second-order sections: with cutoffs far below
+            # the sample rate (e.g. 1 MHz at 3.2 GS/s) the (b, a) form is numerically unstable
+            if 'Chebyshev' in filter_design:
                 ripple_db = filter_config.get('ripple_db', 0.5)
-                b, a = signal.cheby1(filter_order, ripple_db, wn, btype=btype)
+                sos = signal.cheby1(filter_order, ripple_db, wn, btype=btype, output='sos')
             else:
-                # Default to Butterworth
-                b, a = signal.butter(filter_order, wn, btype=btype)
+                # Butterworth (also the default)
+                sos = signal.butter(filter_order, wn, btype=btype, output='sos')
 
-            # Apply the filter using filtfilt for zero-phase filtering
-            y_filtered = signal.filtfilt(b, a, y_data)
-
-            return y_filtered
+            # Apply the filter forwards and backwards for zero-phase filtering. Pad the ends as much as
+            # sosfiltfilt does by default (and filtfilt did), but no more than a short trace allows.
+            ntaps = 2 * len(sos) + 1 - min((sos[:, 2] == 0).sum(), (sos[:, 5] == 0).sum())
+            padlen = min(3 * ntaps, len(y_data) - 1)
+            return signal.sosfiltfilt(sos, y_data, padlen=padlen)
 
         except Exception as e:
             print(f"Error applying {filter_type} filter: {e}")
