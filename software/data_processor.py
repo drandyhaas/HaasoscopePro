@@ -6,7 +6,7 @@ import struct
 import warnings
 import math
 from scipy.signal import butter, filtfilt, find_peaks
-from scipy.optimize import curve_fit
+from scipy.optimize import curve_fit, minimize_scalar
 
 
 # #############################################################################
@@ -109,6 +109,37 @@ def _crossing_period(y, samples_per_period):
     return float(np.average(slopes, weights=weights)) * width
 
 
+def _sine_fit_period(y, samples_per_period):
+    """For a record of only a period or two: the period (in samples) of the sine, plus offset, that fits y best (least
+    squares), searched for from half to twice samples_per_period. None if y isn't close to a sine (the fit leaves more
+    than 10% of its variance), as then the fit's frequency needn't be the waveform's."""
+    width = max(1, len(y) // 512)  # (averaging blocks of samples keeps this quick)
+    if width > 1:
+        y = y[:len(y) // width * width].reshape(-1, width).mean(axis=1)
+    t = np.arange(len(y)) - (len(y) - 1) / 2
+    total = np.sum((y - np.mean(y)) ** 2)
+    if not total > 0:
+        return None
+
+    def residual(log_period):
+        omega = 2 * np.pi / np.exp(log_period)
+        basis = np.column_stack((np.cos(omega * t), np.sin(omega * t), np.ones_like(t)))
+        coefficients = np.linalg.lstsq(basis, y, rcond=None)[0]
+        r = y - basis @ coefficients
+        return float(np.dot(r, r))
+
+    # A coarse scan first, as the residual can have more than one minimum over that range, then refine
+    guess = np.log(samples_per_period / width)
+    grid = guess + np.linspace(-np.log(2), np.log(2), 25)
+    best = int(np.argmin([residual(g) for g in grid]))
+    step = grid[1] - grid[0]
+    result = minimize_scalar(residual, bounds=(grid[best] - step, grid[best] + step), method='bounded',
+                             options={'xatol': 1e-7})
+    if not result.success or result.fun > 0.1 * total:
+        return None
+    return float(np.exp(result.x)) * width
+
+
 @functools.lru_cache(maxsize=8)
 def _hann_window(n):
     window = np.hanning(n)  # (slow to compute for long records, and measured ones keep their length)
@@ -122,7 +153,8 @@ def find_fundamental_frequency_scipy(signal: np.ndarray, sampling_rate: float) -
     The FFT (Hann window, after removing the DC level) finds the fundamental, as the lowest-frequency peak that is at
     least a quarter of the highest one, and interpolates between the FFT bins around it. When the signal holds at least
     one whole period, the spacing of its level crossings refines that (the FFT alone is biased when there are only
-    a few periods); the refined value is used only if it agrees with the FFT's to within a bin."""
+    a few periods); with too few crossings for that, a sine fitted to the signal does, if it fits. The refined value is
+    used only if it agrees with the FFT's to within a bin."""
     y = np.asarray(signal, dtype=float)
     n = len(y)
     if n < 4 or not sampling_rate > 0 or not np.all(np.isfinite(y)):
@@ -157,6 +189,8 @@ def find_fundamental_frequency_scipy(signal: np.ndarray, sampling_rate: float) -
     samples_per_period = n / bin_fft
     if 6 <= samples_per_period <= 2 * n:  # (with fewer samples per period, the FFT has plenty of periods to go on)
         period = _crossing_period(y, samples_per_period)
+        if not period and bin_fft < 4:
+            period = _sine_fit_period(y, samples_per_period)  # (when there aren't two crossings the same way)
         if period and abs(n / period - bin_fft) < 1.0:
             freq = sampling_rate / period
     return float(freq)
