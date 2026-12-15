@@ -512,17 +512,18 @@ class MainWindow(TemplateBaseClass):
         self.socket = DataSocket()
         self.socket.hspro = self
         self.socket.runthethread = True
-        self.socket_thread = threading.Thread(target=self.socket.open_socket, args=(10,))
+        # (a daemon thread, so that a client it is still busy with can't keep the application from exiting)
+        self.socket_thread = threading.Thread(target=self.socket.open_socket, args=(10,), daemon=True)
         self.socket_thread.start()
 
     def close_socket(self):
-        """Safely stops and joins the SCPI socket thread before exiting."""
+        """Stops the SCPI socket thread before exiting."""
         if self.socket is not None:
             print("Closing SCPI socket...")
-            self.socket.runthethread = False
-            # Check if the thread is alive before trying to join it
+            self.socket.stop()
+            # It ends within its polling time (DataSocket.POLL_TIME); don't wait for ever if a client still holds it up
             if self.socket_thread and self.socket_thread.is_alive():
-                self.socket_thread.join()
+                self.socket_thread.join(timeout=2)
 
     # #########################################################################
     # ## Core Application Logic
@@ -1037,10 +1038,18 @@ class MainWindow(TemplateBaseClass):
 
     def update_plot_loop(self):
         """Main acquisition loop, with full status bar and FFT plot updates."""
-        s = self.state
-        if self.socket and self.socket.issending:
-            time.sleep(0.001) # for sync with ngscopeclient thread
+        # Don't change the waveform data while the SCPI thread copies it out for a remote client (ngscopeclient)
+        if self.socket and not self.socket.begin_drawing():
+            time.sleep(0.001)
             return
+        try:
+            self.acquire_and_draw_event()
+        finally:
+            self.state.isdrawing = False  # (also if it raised: a pending SCPI "K" request waits until this is cleared)
+
+    def acquire_and_draw_event(self):
+        """Gets one event from the boards, and processes and draws it (called by update_plot_loop)."""
+        s = self.state
 
         # Some options for testing performance
         profile_event_loop = False
