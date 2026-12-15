@@ -452,7 +452,7 @@ class MainWindow(TemplateBaseClass):
         self.ui.interleavedCheck.setEnabled(can_change_oversampling and self.ui.oversampCheck.isChecked())
 
         # Update chanBox ComboBox based on two-channel mode
-        current_chan = self.ui.chanBox.currentIndex()
+        current_chan = s.selectedchannel
         self.ui.chanBox.blockSignals(True)
         if s.dotwochannel[s.activeboard]:
             # Two-channel mode: show channels 0 and 1
@@ -461,7 +461,7 @@ class MainWindow(TemplateBaseClass):
             for i in range(self.state.num_chan_per_board):
                 self.ui.chanBox.addItem(str(i))
             # Restore previous selection if valid
-            if current_chan < s.num_chan_per_board:
+            if 0 <= current_chan < s.num_chan_per_board:
                 self.ui.chanBox.setCurrentIndex(current_chan)
             else:
                 self.ui.chanBox.setCurrentIndex(0)
@@ -473,6 +473,9 @@ class MainWindow(TemplateBaseClass):
                 self.ui.chanBox.addItem(str(i))
             self.ui.chanBox.setCurrentIndex(0)
         self.ui.chanBox.blockSignals(False)
+        # (with its signals blocked, select_channel doesn't see the change: e.g. on switching from a two-channel board
+        # with ch1 selected to a single-channel board, the selected channel would stay ch1, which that board lacks)
+        s.selectedchannel = self.ui.chanBox.currentIndex()
 
         # Enable/disable Ch 1 trigger options based on two-channel mode
         model = self.ui.risingfalling_comboBox.model()
