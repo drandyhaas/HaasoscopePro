@@ -3427,6 +3427,14 @@ class MainWindow(TemplateBaseClass):
         if self.zoom_window is not None and self.zoom_window.isVisible():
             self.zoom_window.clear_channel_lines()
 
+    def _volts_per_div(self, chan):
+        """The V/div of a channel, from its gain, probe and impedance settings and whether its board oversamples."""
+        s = self.state
+        v_per_div = (s.basevoltage / 1000.) * s.tenx[chan] / pow(10, s.gain[chan] / 20.)
+        if s.dooversample[chan // s.num_chan_per_board]: v_per_div *= 2.0
+        if not s.mohm[chan]: v_per_div /= 2.0
+        return v_per_div
+
     def gain_changed(self):
         """Handles changes to the gain slider."""
         s = self.state
@@ -3438,10 +3446,7 @@ class MainWindow(TemplateBaseClass):
             s.gain[s.activexychannel + s.num_chan_per_board] = s.gain[s.activexychannel]
 
         # Calculate the base Volts per Division
-        db = s.gain[s.activexychannel]
-        v_per_div = (s.basevoltage / 1000.) * s.tenx[s.activexychannel] / pow(10, db / 20.)
-        if s.dooversample[s.activeboard]: v_per_div *= 2.0
-        if not s.mohm[s.activexychannel]: v_per_div /= 2.0
+        v_per_div = self._volts_per_div(s.activexychannel)
 
         oldvperd = s.VperD[s.activexychannel]
         s.VperD[s.activexychannel] = v_per_div
@@ -3574,6 +3579,9 @@ class MainWindow(TemplateBaseClass):
         s.dooversample[board] = bool(checked)
         s.dooversample[board + 1] = bool(checked)
         s.skip_next_event = True  # Skip next event after oversampling change
+        # The input swap below turns the ADCs' LVDS outputs off and on: don't take bad clocks just after it for a
+        # drifted LVDS phase (as for a two-channel mode switch)
+        s.pll_reset_grace_period = 5
 
         # Clear persistence data for both boards in the oversampling pair (ch0 only)
         # but don't change persistence settings
@@ -3584,7 +3592,26 @@ class MainWindow(TemplateBaseClass):
             # Clear any existing persistence data (but don't change settings)
             self.plot_manager.clear_persist(ch_idx)
 
+        if bool(checked):
+            # The second board samples the same input: give it the first board's coupling and attenuation, as
+            # acdc_changed and att_changed do while oversampling (gain and offset are copied below, by gain_changed
+            # and offset_changed; the impedance is never copied)
+            s.acdc[ch0_board2] = s.acdc[ch0_board1]
+            s.att[ch0_board2] = s.att[ch0_board1]
+        else:
+            # The second board is on its own again: its V/div no longer has the oversampling factor. (Keep its
+            # offset in volts, as gain_changed does for the first board.)
+            old_vperd = s.VperD[ch0_board2]
+            s.VperD[ch0_board2] = self._volts_per_div(ch0_board2)
+            if s.VperD[ch0_board2] != 0:
+                s.offset[ch0_board2] = int(s.offset[ch0_board2] * old_vperd / s.VperD[ch0_board2])
+
         self.controller.set_oversampling(board, bool(checked))
+        # The swap changed which front-end channel each channel uses, and setupboard (for a board that was in
+        # two-channel mode) resets them: send all their settings again (gain and offset alone are not enough: the
+        # coupling, impedance and attenuation would stay as the other channel's, e.g. 50 Ohm while 1 MOhm is shown)
+        self._sync_board_settings_to_hardware(board)
+        self._sync_board_settings_to_hardware(board + 1)
         if bool(checked):
             self.ui.interleavedCheck.setEnabled(True)
             self.ui.twochanCheck.setEnabled(False)
