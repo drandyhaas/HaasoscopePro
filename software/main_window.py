@@ -624,8 +624,8 @@ class MainWindow(TemplateBaseClass):
             QMessageBox.warning(self, "FIR Calibration",
                               "FIR calibration must be performed at maximum sample rate.\n\n"
                               "Please set Downsample to 0 (no downsampling) before measuring calibration.\n\n"
-                              "After calibration, the corrections will be applied at all sample rates, "
-                              "though accuracy may be reduced at heavily downsampled rates.")
+                              "The corrections are applied only at the maximum sample rate "
+                              "(downsample 0 or zoomed in).")
             return
 
         # Check current mode of active board

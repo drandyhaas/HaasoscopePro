@@ -323,6 +323,23 @@ class PlotManager(pg.QtCore.QObject):
 
             self.time_changed()
 
+    def _fir_coefficients(self, board_idx):
+        """The FIR frequency response correction for a board's data at its native sample rate, or None.
+
+        Each mode has its own calibration, all taken at the full sample rate (downsample 0). At a lower rate
+        the same taps would act on other frequencies, so the correction applies only at the full rate.
+        """
+        s = self.state
+        if not s.fir_correction_enabled or s.downsamplefactor != 1:
+            return None
+        if s.dooversample[board_idx] and s.dointerleaved[board_idx]:
+            return s.fir_coefficients_interleaved  # interleaved waveform of the board pair (6.4 GS/s)
+        if s.dooversample[board_idx]:
+            return s.fir_coefficients_oversample[board_idx % 2]  # board N and board N+1 calibrated separately
+        if s.dotwochannel[board_idx]:
+            return s.fir_coefficients_twochannel  # 1.6 GS/s per channel
+        return s.fir_coefficients  # 3.2 GS/s
+
     def update_plots(self, xy_data, xydatainterleaved):
         """Updates all visible waveform plots with new data."""
         if not self.state.dodrawing:
@@ -383,6 +400,12 @@ class PlotManager(pg.QtCore.QObject):
 
             if xdatanew is None:
                 continue  # Skip if no data for this line (e.g., secondary interleaved line)
+
+            # Apply frequency response correction (FIR filter) if enabled, at the native sample rate it was
+            # calibrated at: on resampled data the same taps would act on other frequencies
+            fir_coeffs = self._fir_coefficients(board_idx)
+            if fir_coeffs is not None:
+                ydatanew = filtfilt(fir_coeffs, [1.0], ydatanew)
 
             # Store non-resampled data (before doresamp) for math channel calculations
             processed_data_noresamp[li] = (xdatanew.copy(), ydatanew.copy())
@@ -497,33 +520,6 @@ class PlotManager(pg.QtCore.QObject):
             xdatanew = xdatanew + time_skew_offset
             if xdata_noresamp is not None:
                 xdata_noresamp = xdata_noresamp + time_skew_offset
-
-            # Apply frequency response correction (FIR filter) if enabled
-            if s.fir_correction_enabled:
-                # Determine which FIR coefficients to use
-                fir_coeffs = None
-
-                if s.dooversample[board_idx] and s.dointerleaved[board_idx]:
-                    # Interleaved oversampling mode: use interleaved coefficients (6.4 GHz)
-                    fir_coeffs = s.fir_coefficients_interleaved
-                elif s.dooversample[board_idx]:
-                    # Oversampling only (not interleaved): use board-specific coefficients
-                    # Board N uses oversample[0], Board N+1 uses oversample[1]
-                    if board_idx % 2 == 0:
-                        fir_coeffs = s.fir_coefficients_oversample[0]
-                    else:
-                        fir_coeffs = s.fir_coefficients_oversample[1]
-                elif s.dotwochannel[board_idx]:
-                    # Two-channel mode: use two-channel coefficients (1.6 GHz per channel)
-                    fir_coeffs = s.fir_coefficients_twochannel
-                else:
-                    # Non-oversampling, single-channel mode: use regular coefficients (3.2 GHz)
-                    fir_coeffs = s.fir_coefficients
-
-                if fir_coeffs is not None:
-                    ydatanew = filtfilt(fir_coeffs, [1.0], ydatanew)
-                    if ydata_noresamp is not None:
-                        ydata_noresamp = filtfilt(fir_coeffs, [1.0], ydata_noresamp)
 
             # Apply Savitzky-Golay polynomial filtering if enabled
             if s.polynomial_filtering_enabled:
