@@ -1693,6 +1693,23 @@ class MainWindow(TemplateBaseClass):
             if not self.controller.got_exception: self.controller.cleanup()
             event.accept()
             print("Cleanup complete. Exiting.")
+        else:
+            self.power_down_boards_best_effort()  # exiting after a critical error
+
+    def power_down_boards_best_effort(self):
+        """
+        Powers the boards down (ADC and fan off, ...) when exiting after a critical error, since USB often still works
+        then (e.g. after a failed PLL calibration). A board that doesn't answer must not hold up the exit (short reply
+        timeout), stop it, or keep the other boards from being powered down.
+        """
+        if self.controller.got_exception: return  # USB communication has already failed
+        from board import cleanup as power_down_board
+        for board_idx, usb in enumerate(self.usbs):
+            try:
+                usb.set_recv_timeout(250)
+                power_down_board(usb)
+            except Exception as e:
+                print(f"Could not power down board {board_idx}: {e}")
 
     def keyPressEvent(self, event):
         # The shortcuts act on the controls directly, which works even when a control is disabled (e.g. setChecked on
