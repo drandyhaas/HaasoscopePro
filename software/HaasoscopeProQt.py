@@ -5,7 +5,6 @@ import os
 import time
 import argparse
 import traceback
-import ftd2xx
 from PyQt5.QtWidgets import QApplication
 from PyQt5.QtGui import QIcon
 from PyQt5.QtCore import Qt
@@ -14,6 +13,7 @@ from PyQt5.QtCore import Qt
 from main_window import MainWindow
 from utils import oldbytes
 from usbs import connectdevices, orderusbs, tellfirstandlast, version, connect_socket_devices
+from usbs import ftd2xx  # (the ftd2xx package, or a stand-in if the FTDI driver isn't installed)
 from board import clkout_ena
 from utils import get_pwd
 

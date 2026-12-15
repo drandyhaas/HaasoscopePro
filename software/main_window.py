@@ -35,7 +35,7 @@ from SCPIsocket import DataSocket
 from board import setupboard
 from utils import get_pwd
 from dummy_scope.USB_Socket import UsbSocketAdapter
-import ftd2xx
+from usbs import ftd2xx  # (the ftd2xx package, or a stand-in if the FTDI driver isn't installed)
 
 pwd = get_pwd()
 print(f"Current dir is {pwd}")
@@ -194,10 +194,13 @@ class MainWindow(TemplateBaseClass):
             self.ui.runButton.setEnabled(False)
             self.ui.statusBar.showMessage("No hardware detected. Connect a device and restart.")
             self.setup_successful = False
+            from usbs import FTD2XX_ERROR
+            driver_note = ("\n\nThe FTDI D2XX driver is not installed, so boards can't be found: install it as described "
+                           "in the README (Quick start, step 2)." if FTD2XX_ERROR else "")
             QMessageBox.warning(self, "Hardware Not Found",
                                 "No Haasoscope Pro boards were detected.\n\n"
                                 "The application is running in a disconnected state. "
-                                "Please connect a device and restart the program to continue.")
+                                "Please connect a device and restart the program to continue." + driver_note)
 
         self.last_time = time.time()
         self.fps = None
