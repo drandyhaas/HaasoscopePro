@@ -52,14 +52,6 @@ module triggerer(
 //exttrigin is boardin[4], SMA in on back panel
 assign led = exttrigin;
 
-//auxout is debugout[10], SMA out on back panel
-assign auxout = 
-   (auxoutselector_sync==0) ? 1'b0: 
-   (auxoutselector_sync==1) ? auxtrigout : 
-   (auxoutselector_sync==2) ? eventtimecounter[15] : 
-   (auxoutselector_sync==3) ? clklvds : 
-   1'b0;
-
 integer     rollingtriggercounter = 0;
 reg [7:0]   tot_counter = 0;
 reg [7:0]   trigger_delay_counter = 0, trigger_holdoff_counter = 0;
@@ -96,6 +88,14 @@ reg         didreadout_sync = 0;
 reg         exttrigin_sync = 0, exttrigin_sync_last = 0, exttrig_rising = 0;
 reg         lvdsin_trig_sync = 0, lvdsin_trig_b_sync = 0;
 reg [1:0]   firstlast_sync = 0;
+
+//auxout is debugout[10], SMA out on back panel
+assign auxout = 
+   (auxoutselector_sync==0) ? 1'b0: 
+   (auxoutselector_sync==1) ? auxtrigout : 
+   (auxoutselector_sync==2) ? eventtimecounter[15] : 
+   (auxoutselector_sync==3) ? clklvds : 
+   1'b0;
 
 // Macro to reject trigger and reset to state 1
 `define REJECT_RUNT \
@@ -174,19 +174,6 @@ always @ (posedge clklvds) begin
    end
    else lvdsout_trig_b = 1'b0;
    
-   // rolling trigger
-   if (dorolling_sync && acqstate>0 && acqstate<200) begin
-      if (rollingtriggercounter==8000000) begin // ~10 Hz
-         sample_triggered = 0;
-         downsamplemergingcounter_triggered <= downsamplemergingcounter;
-         ram_address_triggered <= ram_wr_address - triggerToT_sync; // remember where the trigger happened
-         lvdsout_trig = 1'b1; // tell the others
-         lvdsout_trig_b = 1'b1;
-         acqstate <= 8'd250; // trigger
-      end
-      else rollingtriggercounter <= rollingtriggercounter + 1;
-   end
-
    case (acqstate)
    0 : begin // ready
       auxtrigout <= 0;
@@ -488,6 +475,26 @@ always @ (posedge clklvds) begin
 
    default : acqstate <= 8'd0;
    endcase
+
+   // rolling trigger
+   // This must come after the case statement, so that its assignments win over any made there on the same clock
+   // (e.g. state 1 going to 2, or state 2 going to 242 or back to 1); otherwise the others get triggered but we don't.
+   // acqstate here is still the value from before this clock, as in the case statement.
+   if (dorolling_sync && acqstate>0 && acqstate<200) begin
+      if (rollingtriggercounter==8000000) begin // ~10 Hz
+         sample_triggered = 0;
+         sample1_triggered <= 0; // no trigger edge was measured, so don't let state 250 compute a phase from these
+         sample2_triggered <= 0;
+         sample3_triggered <= 0;
+         sample4_triggered <= 0;
+         downsamplemergingcounter_triggered <= downsamplemergingcounter;
+         ram_address_triggered <= ram_wr_address - triggerToT_sync; // remember where the trigger happened
+         lvdsout_trig = 1'b1; // tell the others
+         lvdsout_trig_b = 1'b1;
+         acqstate <= 8'd250; // trigger
+      end
+      else rollingtriggercounter <= rollingtriggercounter + 1;
+   end
 end
 
 endmodule
