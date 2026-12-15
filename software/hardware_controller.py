@@ -498,7 +498,7 @@ class HardwareController:
                 if state.lvds_calibration_cycles >= state.lvds_calibration_max_cycles:
                     # Timeout - record error and move to next board or finish
                     error_msg = f"Board {echoboard}: Calibration timed out after {state.lvds_calibration_max_cycles} cycles"
-                    print(f"  ✗ {error_msg}")
+                    print(f"  FAILED: {error_msg}")
                     state.lvds_calibration_results.append(error_msg)
                     state.doexttrigecho[echoboard] = False
                     self._finish_lvds_calibration()
@@ -536,7 +536,7 @@ class HardwareController:
                         direction = "backward" if echoboard < board_idx else "forward"
                         result_str = f"Board {echoboard}: {lvdstrigdelay:.2f} cycles ({direction})"
                         state.lvds_calibration_results.append(result_str)
-                        print(f"  ✓ Board {echoboard} calibrated: {lvdstrigdelay:.2f} LVDS cycles ({direction})")
+                        print(f"  OK: Board {echoboard} calibrated: {lvdstrigdelay:.2f} LVDS cycles ({direction})")
 
                         # Move to next board
                         state.lvds_calibration_current_idx += 1

@@ -4,6 +4,7 @@ import sys
 import os
 import time
 import argparse
+import traceback
 import ftd2xx
 from PyQt5.QtWidgets import QApplication
 from PyQt5.QtGui import QIcon
@@ -16,8 +17,48 @@ from usbs import connectdevices, orderusbs, tellfirstandlast, version, connect_s
 from board import clkout_ena
 from utils import get_pwd
 
+def make_console_output_safe():
+    """
+    A character the console can't encode (e.g. a check mark printed while stdout is redirected to a file on Windows,
+    which then uses cp1252) would raise UnicodeEncodeError in whatever code printed it. Print a replacement instead.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
+
+
+def install_exception_hook():
+    """
+    An exception that escapes a Qt slot or timer callback goes to sys.excepthook; with Python's default hook, PyQt5
+    would abort the application. (Importing pyqtgraph happens to install a hook that prevents that, but it prints every
+    occurrence in full.) Print it and keep running, without depending on pyqtgraph for that, and print an exception
+    that keeps happening (e.g. in the acquisition loop, every event) in full only once, then just count it.
+    """
+    counts = {}
+
+    def hook(exc_type, exc, tb):
+        if issubclass(exc_type, KeyboardInterrupt):  # Ctrl+C in the console: quit, through the normal clean-up
+            sys.__excepthook__(exc_type, exc, tb)
+            app = QApplication.instance()
+            if app is not None: app.closeAllWindows()
+            return
+        frames = traceback.extract_tb(tb)
+        where = (exc_type, frames[-1].filename, frames[-1].lineno) if frames else (exc_type,)
+        n = counts[where] = counts.get(where, 0) + 1
+        if n == 1:
+            print("Unhandled exception (the program keeps running):", file=sys.stderr)
+            traceback.print_exception(exc_type, exc, tb)
+        elif n in (10, 100, 1000) or n % 10000 == 0:
+            print(f"Unhandled exception has now happened {n} times: {exc_type.__name__}: {exc}", file=sys.stderr)
+
+    sys.excepthook = hook
+
+
 # --- Main Application Execution ---
 if __name__ == '__main__':
+    make_console_output_safe()
+    install_exception_hook()
+
     # Parse command-line arguments
     parser = argparse.ArgumentParser(description='HaasoscopePro Oscilloscope Software')
     parser.add_argument('--socket', action='append', metavar='ADDRESS',

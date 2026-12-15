@@ -43,6 +43,8 @@ print(f"Current dir is {pwd}")
 
 WindowTemplate, TemplateBaseClass = loadUiType(pwd + "/HaasoscopePro.ui")
 class MainWindow(TemplateBaseClass):
+    HISTORY_MEMORY_BUDGET = 1e9  # bytes the history buffer may use
+
     def __init__(self, usbs, testing_mode=False, using_usb3=False):
         super().__init__()
 
@@ -119,7 +121,7 @@ class MainWindow(TemplateBaseClass):
         self.history_window.event_selected.connect(self.on_history_event_selected)
         self.history_window.window_closed.connect(self.on_history_window_closed)
         self.history_window.history_loaded.connect(self.on_history_loaded)
-        self.history_buffer = deque(maxlen=100)  # Circular buffer for 100 events
+        self.history_buffer = deque(maxlen=100)  # Circular buffer for 100 events (fewer if they'd use too much memory)
         self.displaying_history = False  # Flag to indicate if showing historical data
         self.current_history_index = None  # Index of currently displayed historical event
         self.was_running_before_history = False  # Track if we were running when history opened
@@ -442,7 +444,9 @@ class MainWindow(TemplateBaseClass):
         # 2. Determine the ENABLED state of the oversampling box.
         #    The user should only be able to CHANGE the oversampling setting
         #    when the primary (even) board of a pair is selected.
-        can_change_oversampling = (s.num_board > 1 and s.activeboard % 2 == 0 and not s.dotwochannel[s.activeboard])
+        #    The pair's second board must exist (with an odd number of boards, the last one has no partner).
+        can_change_oversampling = (s.activeboard % 2 == 0 and s.activeboard + 1 < s.num_board
+                                   and not s.dotwochannel[s.activeboard])
         self.ui.oversampCheck.setEnabled(can_change_oversampling)
         self.ui.interleavedCheck.setEnabled(can_change_oversampling and self.ui.oversampCheck.isChecked())
 
@@ -713,6 +717,19 @@ class MainWindow(TemplateBaseClass):
         old_dodrawing = self.state.dodrawing
         self.state.dodrawing = False
 
+        restored = []
+        def restore_drawing_and_depth():
+            """Undoes the temporary depth and drawing settings, once: before the analysis, or on any way out."""
+            if restored: return
+            restored.append(True)
+            self.state.dodrawing = old_dodrawing
+            if old_depth != calibration_depth:
+                self.state.expect_samples = old_depth
+                self.allocate_xy_data()
+                self.controller.send_trigger_info_all()
+                self.sync_depth_ui_from_state()
+                print(f"FIR calibration: Restored depth to {old_depth}")
+
         # Helper function to capture waveforms from a specific channel, called in single-channel (non-oversampling) and two-channel modes
         def capture_board_waveforms(board_idx, num_averages, channel_idx=None):
 
@@ -893,14 +910,7 @@ class MainWindow(TemplateBaseClass):
                                       f"Only captured {len(captured_waveforms)} waveforms. Need at least 10 for good calibration.")
                     return
 
-            # Restore drawing and depth
-            self.state.dodrawing = old_dodrawing
-            if old_depth != calibration_depth:
-                self.state.expect_samples = old_depth
-                self.allocate_xy_data()
-                self.controller.send_trigger_info_all()
-                self.sync_depth_ui_from_state()
-                print(f"FIR calibration: Restored depth to {old_depth}")
+            restore_drawing_and_depth()
 
             # Compute sample rate in Hz
             sample_rate_hz = self.state.samplerate * 1e9  # Convert GHz to Hz
@@ -1011,15 +1021,11 @@ class MainWindow(TemplateBaseClass):
                     QMessageBox.critical(self, "FIR Calibration Failed", result['message'])
 
         except Exception as e:
-            # Restore drawing and depth on error
-            self.state.dodrawing = old_dodrawing
-            if old_depth != calibration_depth:
-                self.state.expect_samples = old_depth
-                self.allocate_xy_data()
-                self.controller.send_trigger_info_all()
-                self.sync_depth_ui_from_state()
-                print(f"FIR calibration error: Restored depth to {old_depth}")
+            restore_drawing_and_depth()
             QMessageBox.critical(self, "FIR Calibration Error", f"Error during calibration: {str(e)}")
+        finally:
+            # (the early returns when too few waveforms were captured skip the restore above)
+            restore_drawing_and_depth()
 
     def save_fir_filter(self):
         """Save FIR calibration to a separate file."""
@@ -1195,18 +1201,21 @@ class MainWindow(TemplateBaseClass):
                 do_meanrms_calibration(self)
 
         # Check if autocalibration is collecting data
-        if s.triggerautocalibration[s.activeboard]: autocalibration(self)
+        # (a re-run is requested for the pair that was calibrated, whichever board is active now)
+        for board_idx in range(s.num_board):
+            if s.triggerautocalibration[board_idx]: autocalibration(self, board=board_idx)
         if hasattr(self, 'autocalib_collector') and self.autocalib_collector is not None:
+            cal_board = self.autocalib_collector.board
             if self.autocalib_collector.was_drawing is None:
                 self.autocalib_collector.was_drawing = s.dodrawing  # remember if we were drawing before calibration
                 s.dodrawing = False
-                if s.extraphasefortad[s.activeboard + 1] and not s.triggerautocalibration[s.activeboard]:
+                if s.extraphasefortad[cal_board + 1] and not s.triggerautocalibration[cal_board]:
                     print("Resetting PLL extra phase. Adjusting PLL a step back up on other board.")
-                    self.controller.do_phase(s.activeboard + 1, plloutnum=0, updown=1, pllnum=0)
-                    self.controller.do_phase(s.activeboard + 1, plloutnum=1, updown=1, pllnum=0)
-                    self.controller.do_phase(s.activeboard + 1, plloutnum=2, updown=1, pllnum=0)
-                    s.extraphasefortad[s.activeboard + 1] = 0
-                s.triggerautocalibration[s.activeboard] = False
+                    self.controller.do_phase(cal_board + 1, plloutnum=0, updown=1, pllnum=0)
+                    self.controller.do_phase(cal_board + 1, plloutnum=1, updown=1, pllnum=0)
+                    self.controller.do_phase(cal_board + 1, plloutnum=2, updown=1, pllnum=0)
+                    s.extraphasefortad[cal_board + 1] = 0
+                s.triggerautocalibration[cal_board] = False
             done = self.autocalib_collector.collect_event_data()
             if done:
                 # Done collecting, apply calibration
@@ -1296,16 +1305,24 @@ class MainWindow(TemplateBaseClass):
 
         # Store event in history buffer (only if not displaying historical data)
         if not self.displaying_history:
+            # (the interleaved array is twice the size of xydata and only used while some board interleaves)
+            store_interleaved = self.xydatainterleaved is not None and any(s.dointerleaved)
             event_data = {
                 'timestamp': datetime.now(),
                 'xydata': self.xydata.copy(),
-                'xydatainterleaved': self.xydatainterleaved.copy() if self.xydatainterleaved is not None else None
+                'xydatainterleaved': self.xydatainterleaved.copy() if store_interleaved else None
             }
             self.history_buffer.append(event_data)
+            # At large depths 100 events don't fit in memory: keep fewer
+            event_bytes = event_data['xydata'].nbytes + (event_data['xydatainterleaved'].nbytes if store_interleaved else 0)
+            max_events = max(1, int(self.HISTORY_MEMORY_BUDGET // event_bytes))
+            while len(self.history_buffer) > max_events:
+                self.history_buffer.popleft()
 
         if self.recorder.is_recording:
             lines_vis = [line.isVisible() for line in self.plot_manager.lines]
             self.recorder.record_event(self.xydata, self.plot_manager.otherlines['vline'].value(), lines_vis)
+            if self.recorder.error: self.show_recording_error()
 
         if self.fftui and self.fftui.isVisible():
             active_channel_name = f"CH{s.activexychannel + 1}"
@@ -1669,6 +1686,9 @@ class MainWindow(TemplateBaseClass):
             print("Cleanup complete. Exiting.")
 
     def keyPressEvent(self, event):
+        # The shortcuts act on the controls directly, which works even when a control is disabled (e.g. setChecked on
+        # a disabled checkbox still emits its signal), so each one checks that its control is enabled.
+        if self.state.num_board < 1: return
         modifiers = QtWidgets.QApplication.keyboardModifiers()
         if event.key() == QtCore.Qt.Key_Up:
             if modifiers & QtCore.Qt.ShiftModifier:
@@ -1702,12 +1722,13 @@ class MainWindow(TemplateBaseClass):
             if modifiers & QtCore.Qt.ControlModifier:
                 # Ctrl+Right: Increase trigger position
                 self.ui.thresholdPos.setValue(self.ui.thresholdPos.value() + 100)
-            else:
+            elif self.ui.timefastButton.isEnabled():  # (disabled at the fastest timebase)
                 self.time_fast()
 
         # Space: Toggle run/pause
         if event.key() == QtCore.Qt.Key_Space:
-            self.dostartstop()
+            if self.ui.runButton.isEnabled():  # (disabled e.g. when the firmware is too old)
+                self.dostartstop()
 
         # R: Set rising edge trigger on current channel
         if event.key() == QtCore.Qt.Key_R:
@@ -1734,7 +1755,8 @@ class MainWindow(TemplateBaseClass):
 
         # T: Toggle two-channel mode
         if event.key() == QtCore.Qt.Key_T:
-            self.ui.twochanCheck.setChecked(not self.ui.twochanCheck.isChecked())
+            if self.ui.twochanCheck.isEnabled():  # (disabled while oversampling)
+                self.ui.twochanCheck.setChecked(not self.ui.twochanCheck.isChecked())
 
         # C: Toggle between channel 0 and 1 (in two-channel mode)
         if event.key() == QtCore.Qt.Key_C:
@@ -1878,8 +1900,7 @@ class MainWindow(TemplateBaseClass):
             self.ui.runButton.setChecked(True)
             # If resuming from history display, clear the flag
             if self.displaying_history:
-                self.displaying_history = False
-                self.current_history_index = None
+                self.leave_history_display()
         else:
             self.update_timer.stop()
             self.measurement_timer.stop()
@@ -2452,9 +2473,17 @@ class MainWindow(TemplateBaseClass):
                     return
                 self.recorder.record_dir = d
             if self.recorder.start(): self.ui.actionRecord.setText("Stop recording")
+            else: self.show_recording_error()
         else:
             self.recorder.stop()
             self.ui.actionRecord.setText("Record to file")
+
+    def show_recording_error(self):
+        """Tells the user why recording stopped (or didn't start), e.g. disk full or the drive removed."""
+        message, self.recorder.error = self.recorder.error, None
+        self.ui.actionRecord.setText("Record to file")
+        # (from the event loop, not from inside the event processing that found the error)
+        QtCore.QTimer.singleShot(0, lambda: QMessageBox.warning(self, "Recording stopped", message))
 
     def save_setup(self):
         """Save current scope setup to a JSON file."""
@@ -2953,13 +2982,15 @@ class MainWindow(TemplateBaseClass):
             self.state.paused = True
             self.ui.runButton.setChecked(False)
 
-        # Get the selected event data from the buffer
-        if 0 <= event_index < len(self.history_buffer):
-            event = self.history_buffer[event_index]
+        # Get the selected event from the list the history window shows (if acquisition was running while the window
+        # was open, the live buffer has moved on since, so the same index there is a different event)
+        events = self.history_window.current_event_buffer
+        if 0 <= event_index < len(events):
+            event = events[event_index]
 
-            # Replace current data with historical data
-            self.xydata = event['xydata']
-            self.xydatainterleaved = event['xydatainterleaved']
+            # Replace current data with (copies of) the historical data: the processor writes the live data into
+            # these arrays again after resuming, which must not change the stored event
+            self.xydata, self.xydatainterleaved = self.fit_history_event(event)
 
             # Update the plot with the historical data
             self.plot_manager.update_plots(self.xydata, self.xydatainterleaved)
@@ -2983,19 +3014,55 @@ class MainWindow(TemplateBaseClass):
                     self.math_reference_data, self.math_reference_visible
                 )
 
+    def fit_history_event(self, event):
+        """
+        Returns copies of a history event's xydata and xydatainterleaved, shaped for the current number of channels
+        (an event loaded from a file may come from a setup with a different number of boards). An event stored
+        without interleaved data gets the current array's copy, so the plot can still interleave.
+        """
+        s = self.state
+        num_ch = s.num_chan_per_board * s.num_board
+        xy = np.asarray(event['xydata'], dtype=float)
+        if xy.shape[0] != num_ch:
+            print(f"This history event has {xy.shape[0]} channels and the scope has {num_ch}: "
+                  f"showing the first {min(xy.shape[0], num_ch)}")
+            fitted = np.zeros((num_ch,) + xy.shape[1:])
+            n = min(xy.shape[0], num_ch)
+            fitted[:n] = xy[:n]
+            xy = fitted
+        else:
+            xy = xy.copy()
+        ishape = (num_ch, 2, 2 * xy.shape[2])
+        inter = event['xydatainterleaved']
+        if inter is not None and np.shape(inter) == ishape:
+            inter = np.array(inter, dtype=float)
+        elif self.xydatainterleaved is not None and self.xydatainterleaved.shape == ishape:
+            inter = self.xydatainterleaved.copy()
+        else:
+            inter = np.zeros(ishape)
+        return xy, inter
+
+    def leave_history_display(self):
+        """
+        Back to live data after showing a history event: the arrays now hold the event's copy, whose time axis is from
+        when it was taken (maybe another timebase, or zeros for a loaded file), so start from new arrays.
+        """
+        self.displaying_history = False
+        self.current_history_index = None
+        self.xydata = np.zeros(0)  # (so that allocate_xy_data allocates, with the current time axis)
+        self.allocate_xy_data()
+
     def resume_live_acquisition(self):
         """Resume live data acquisition after viewing history."""
         if self.displaying_history:
-            self.displaying_history = False
-            self.current_history_index = None
+            self.leave_history_display()
             self.update_timer.start(0)
 
     def on_history_window_closed(self):
         """Slot called when the history window is closed."""
         # If we were running when the history window was opened, resume running
         if self.was_running_before_history and self.displaying_history:
-            self.displaying_history = False
-            self.current_history_index = None
+            self.leave_history_display()
             self.state.paused = False
             self.ui.runButton.setChecked(True)
             self.update_timer.start(0)

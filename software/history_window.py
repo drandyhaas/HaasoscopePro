@@ -125,32 +125,17 @@ class HistoryWindow(QWidget):
             file_path += ".npz"
 
         try:
-            # Prepare data for saving
-            num_events = len(self.current_event_buffer)
-            timestamps = []
-            xydata_list = []
-            xydatainterleaved_list = []
-
-            for event in self.current_event_buffer:
-                if event is not None:
-                    # Save timestamp as ISO format string
-                    timestamps.append(event['timestamp'].isoformat())
-                    # Ensure arrays are proper float64 numpy arrays
-                    xydata_list.append(np.asarray(event['xydata'], dtype=np.float64))
-                    xydatainterleaved_list.append(
-                        np.asarray(event['xydatainterleaved'], dtype=np.float64)
-                        if event['xydatainterleaved'] is not None
-                        else np.array([], dtype=np.float64)
-                    )
-
-            # Save to npz file
-            np.savez_compressed(
-                file_path,
-                num_events=num_events,
-                timestamps=np.array(timestamps, dtype=object),
-                xydata=np.array(xydata_list, dtype=object),
-                xydatainterleaved=np.array(xydatainterleaved_list, dtype=object)
-            )
+            # One array per event, since events can differ in size (the depth may have changed between them), and no
+            # object arrays, so the file loads without pickle
+            events = [event for event in self.current_event_buffer if event is not None]
+            num_events = len(events)
+            arrays = {'format_version': 2, 'num_events': num_events,
+                      'timestamps': np.array([event['timestamp'].isoformat() for event in events], dtype=str)}
+            for i, event in enumerate(events):
+                arrays[f'xydata_{i}'] = np.asarray(event['xydata'], dtype=np.float64)
+                if event['xydatainterleaved'] is not None:
+                    arrays[f'xydatainterleaved_{i}'] = np.asarray(event['xydatainterleaved'], dtype=np.float64)
+            np.savez_compressed(file_path, **arrays)
 
             QMessageBox.information(self, "Success", f"Saved {num_events} events to {file_path}")
 
@@ -175,27 +160,32 @@ class HistoryWindow(QWidget):
             return  # User cancelled
 
         try:
-            # Load from npz file
-            data = np.load(file_path, allow_pickle=True)
-
+            data = np.load(file_path, allow_pickle=False)
             num_events = int(data['num_events'])
-            timestamps = data['timestamps']
-            xydata_list = data['xydata']
-            xydatainterleaved_list = data['xydatainterleaved']
-
-            # Reconstruct event buffer
             event_buffer = []
-            for i in range(num_events):
-                # Ensure arrays are proper numpy arrays with float dtype
-                xydata_array = np.asarray(xydata_list[i], dtype=np.float64)
-                xydatainterleaved_array = np.asarray(xydatainterleaved_list[i], dtype=np.float64) if xydatainterleaved_list[i].size > 0 else None
-
-                event = {
-                    'timestamp': datetime.fromisoformat(timestamps[i]),
-                    'xydata': xydata_array,
-                    'xydatainterleaved': xydatainterleaved_array
-                }
-                event_buffer.append(event)
+            if 'format_version' in data.files:
+                timestamps = data['timestamps']
+                for i in range(num_events):
+                    event_buffer.append({
+                        'timestamp': datetime.fromisoformat(str(timestamps[i])),
+                        'xydata': data[f'xydata_{i}'],
+                        'xydatainterleaved': data[f'xydatainterleaved_{i}'] if f'xydatainterleaved_{i}' in data.files else None
+                    })
+            else:
+                # Files saved before format 2 hold object arrays, which need pickle (only load files you trust)
+                data = np.load(file_path, allow_pickle=True)
+                timestamps = data['timestamps']
+                xydata_list = data['xydata']
+                xydatainterleaved_list = data['xydatainterleaved']
+                for i in range(num_events):
+                    # Ensure arrays are proper numpy arrays with float dtype
+                    xydata_array = np.asarray(xydata_list[i], dtype=np.float64)
+                    xydatainterleaved_array = np.asarray(xydatainterleaved_list[i], dtype=np.float64) if xydatainterleaved_list[i].size > 0 else None
+                    event_buffer.append({
+                        'timestamp': datetime.fromisoformat(timestamps[i]),
+                        'xydata': xydata_array,
+                        'xydatainterleaved': xydatainterleaved_array
+                    })
 
             # Emit signal to update main window's history buffer
             self.history_loaded.emit(event_buffer)
