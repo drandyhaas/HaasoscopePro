@@ -12,7 +12,7 @@ from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QComboBox,
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QPixmap, QIcon
 import numpy as np
-from scipy import signal, interpolate
+from scipy import signal
 
 
 # --- Custom operation expressions ---
@@ -1336,21 +1336,12 @@ class MathChannelsWindow(QWidget):
             has_fractional_shift = fractional_part > 1e-9  # Tolerance for floating point comparison
 
             if use_interpolation and has_fractional_shift:
-                # Use interpolation for sub-sample accurate shifting
-                # Create interpolation function (linear interpolation)
-                # Use 'extrapolate' to handle edge cases
-                interp_func = interpolate.interp1d(
-                    x_data, y_data, kind='linear',
-                    bounds_error=False, fill_value='extrapolate'
-                )
-
-                # Calculate shifted time points
-                # Positive shift = delay (shift right), so subtract from time
-                # Negative shift = advance (shift left), so add to time
-                x_shifted = x_data - (shift_samples * dt)
-
-                # Interpolate at the shifted time points
-                y_shifted = interp_func(x_shifted)
+                # Sub-sample accurate shift with circular wrapping, like the integer shift below:
+                # y_shifted[n] = y[n - shift], linearly interpolated between the two nearest samples.
+                # Positive shift = delay (shift right), Negative shift = advance (shift left)
+                whole = int(np.floor(shift_samples))
+                frac = shift_samples - whole
+                y_shifted = (1.0 - frac) * np.roll(y_data, whole) + frac * np.roll(y_data, whole + 1)
 
                 return y_shifted
             else:
