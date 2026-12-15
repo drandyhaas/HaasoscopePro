@@ -275,6 +275,7 @@ def setupboard(usb, dopattern: int, twochannel: bool, dooverrange: bool, do1v: b
         spicommand(usb, "LMODE", 0x02, 0x01, 0x07, False)  # Single channel
     spicommand(usb, "LVDS_SWING", 0x00, 0x48, 0x00, False)  # High swing
     spicommand(usb, "LCTRL", 0x02, 0x04, 0x0a, False)  # 2's complement
+    spicommand(usb, "PAT_SEL", 0x02, 0x05, 0x02, False)  # ADC samples, not the test pattern (used during LVDS phase calibration)
     swapinputs(usb, False, insetup=True)  # Default to un-swapped inputs
     spicommand(usb, "TAD", 0x02, 0xB6, 0, False)  # Default TAD (ADC timing)
 

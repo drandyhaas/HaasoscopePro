@@ -228,6 +228,19 @@ class DataProcessor:
 
         return nbadclkA, nbadclkB, nbadclkC, nbadclkD, nbadstr
 
+    @staticmethod
+    def pattern_errors(data):
+        """
+        While the ADC sends its test pattern (during the LVDS phase calibration), the data repeat every 4 RAM
+        addresses, so a sample word that differs from the one 4 addresses later was received with bit errors.
+        Returns the number of such words in an event's raw data (50 16-bit words per address, 40 of them samples).
+        """
+        words = np.frombuffer(data, dtype='<i2')
+        n = len(words) // 50
+        if n <= 4: return 0
+        samples = words[:n * 50].reshape(n, 50)[:, :40]
+        return int(np.count_nonzero(samples[:-4] != samples[4:]))
+
     def _calculate_downsample_offset(self, sample_triggered, board_idx):
         """Calculates the total sample offset for data alignment."""
         state = self.state

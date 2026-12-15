@@ -135,7 +135,7 @@ class MainWindow(TemplateBaseClass):
         self.status_timer = QtCore.QTimer()
         self.status_timer.timeout.connect(self.update_status_bar)
         self.fan_timer = QtCore.QTimer()
-        self.fan_timer.timeout.connect(self.controller.update_fan)
+        self.fan_timer.timeout.connect(self.periodic_hardware_check)
 
         # 7. Run the main initialization and hardware setup sequence
         if self.state.num_board > 0:
@@ -1147,6 +1147,7 @@ class MainWindow(TemplateBaseClass):
             board_indices.remove(s.noextboard)
             board_indices.insert(0, s.noextboard)
 
+        calibrating = any(p > -10 for p in s.plljustreset)  # some board is calibrating its LVDS phase (see below)
         for board_idx in board_indices:
             if board_idx not in raw_data_map:
                 continue
@@ -1172,8 +1173,10 @@ class MainWindow(TemplateBaseClass):
                 QMessageBox.critical(self, title, message)
                 sys.exit(-7)
             if s.plljustreset[board_idx] > -10:
-                # If a reset is already in progress, continue it.
-                self.controller.adjustclocks(board_idx, nbadA, nbadB, nbadC, nbadD, nbadS, self)
+                # If a calibration is already in progress, continue it. While the ADC sends its test pattern,
+                # also count the data words with bit errors.
+                nbaddata = self.processor.pattern_errors(raw_data) if self.controller.adc_pattern_on[board_idx] else 0
+                self.controller.adjustclocks(board_idx, nbadA, nbadB, nbadC, nbadD, nbadS, self, nbaddata)
             elif s.pll_reset_grace_period > 0:
                 # If in the grace period, ignore any bad clock signals.
                 pass
@@ -1181,13 +1184,19 @@ class MainWindow(TemplateBaseClass):
                 # Don't trigger PLL resets during LVDS calibration
                 pass
             elif (nbadA + nbadB + nbadC + nbadD + nbadS) > 0 and not self.state.using_usb3:
-                # If not in a reset and not in grace period, trigger a new reset on error.
-                print(f"Bad clock/strobe detected on board {board_idx}. Triggering PLL reset.")
-                self.controller.pllreset(board_idx)
+                # The capture phase has drifted to the edge of the eye: re-center it (this escalates to a PLL reset
+                # only if no eye is found)
+                print(f"Bad clock/strobe detected on board {board_idx}. Re-centering the LVDS phase.")
+                self.controller.start_phase_sweep(board_idx)
 
         # Decrement the grace period counter once per event, outside the board loop
         if s.pll_reset_grace_period > 0:
             s.pll_reset_grace_period -= 1
+
+        # Events taken while a board calibrates its LVDS phase are only for that (they hold the ADC test pattern, or
+        # data with bit errors): don't draw, record, measure or calibrate with them
+        if calibrating:
+            return False
 
         # Do mean rms calibration for oversampling boards if needed
         for board_idx in range(s.num_board):
@@ -3559,6 +3568,14 @@ class MainWindow(TemplateBaseClass):
     def dopllreset(self):
         while self.state.downsamplezoom>1: self.time_slow()
         self.controller.pllreset(self.state.activeboard)
+
+    def periodic_hardware_check(self):
+        """Every ~10 s: set the fans from the temperatures, and re-center the LVDS capture phase of boards whose
+        temperature has drifted since they were calibrated (the eye moves with temperature)."""
+        self.controller.update_fan()
+        autocalibrating = getattr(self, 'autocalib_collector', None) is not None or any(self.state.triggerautocalibration)
+        if not autocalibrating:
+            self.controller.recenter_if_temperature_changed()
 
     def tad_changed(self, value):
         self.state.tad[self.state.activeboard] = value
