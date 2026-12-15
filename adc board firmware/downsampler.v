@@ -75,6 +75,7 @@ always @ (posedge clklvds) begin
    for (i=0;i<40;i=i+1) begin
       lvdsbitsout[14*i+12 +:2] <= sampleclkstr[i]; // always use the same clk and str bits
       samplevalue2[i] <= samplevalue[i]; // pipeline just so the delay is the same for this and higher downsample rates - also helps with timing closure
+      // (the paths without highres also read samplevalue2, so they have the same delay as the highres paths, which add up samplevalue into highressamplevalue first)
    end
 
    if (channeltype_sync[0]==1'b0) begin // single channel mode
@@ -97,8 +98,8 @@ always @ (posedge clklvds) begin
                     lvdsbitsout[14*(i*2+1) +:12] <= highressamplevalue[1*10+i][1+:12]; // shift left 1 bit, thus dividing by 2
                 end
                 else begin
-                    lvdsbitsout[14*(i*2+0) +:12] <= samplevalue[20+1*i]; // every bit from chan 2 into bit 0,2,4...18
-                    lvdsbitsout[14*(i*2+1) +:12] <= samplevalue[0+1*i]; // every bit from chan 0 into bit 1,3,5...19
+                    lvdsbitsout[14*(i*2+0) +:12] <= samplevalue2[20+1*i]; // every bit from chan 2 into bit 0,2,4...18
+                    lvdsbitsout[14*(i*2+1) +:12] <= samplevalue2[0+1*i]; // every bit from chan 0 into bit 1,3,5...19
                 end
                 lvdsbitsout[14*(i*2+20) +:12] <= lvdsbitsout[14*(i*2+0) +:12]; // move what was in first 20 into second 20
                 lvdsbitsout[14*(i*2+21) +:12] <= lvdsbitsout[14*(i*2+1) +:12];
@@ -112,7 +113,7 @@ always @ (posedge clklvds) begin
                     lvdsbitsout[14*i +:12] <= highressamplevalue[i][2+:12]; // shift left 2 bits, thus dividing by 4
                 end
                 else begin
-                    lvdsbitsout[14*i +:12] <= samplevalue[0+1*i]; // every bit of chan 0
+                    lvdsbitsout[14*i +:12] <= samplevalue2[0+1*i]; // every bit of chan 0
                 end
                 for (j=0;j<30;j=j+10) begin
                     lvdsbitsout[14*(i+10+j) +:12] <= lvdsbitsout[14*(i+j) +:12]; // move what was in first 10 into second 10
@@ -127,7 +128,7 @@ always @ (posedge clklvds) begin
                     lvdsbitsout[14*i +:12] <= highressamplevalue[i][3+:12]; // shift left 3 bits, thus dividing by 8
                 end
                 else begin
-                    lvdsbitsout[14*i +:12] <= samplevalue[0+2*i]; // every other bit of chan 0
+                    lvdsbitsout[14*i +:12] <= samplevalue2[0+2*i]; // every other bit of chan 0
                 end
                 for (j=0;j<35;j=j+5) begin
                     lvdsbitsout[14*(i+5+j) +:12] <= lvdsbitsout[14*(i+j) +:12]; // move what was in first 5 into second 5
@@ -145,7 +146,7 @@ always @ (posedge clklvds) begin
                     lvdsbitsout[14*i +:12] <= highressamplevalue[i][4+:12]; // would like to have divided by 20, but instead skip every 5th bit, and divide by 16
                 end
                 else begin
-                    lvdsbitsout[14*i +:12] <= samplevalue[0+5*i]; // every first and fifth bit of chan 0
+                    lvdsbitsout[14*i +:12] <= samplevalue2[0+5*i]; // every first and fifth bit of chan 0
                 end
                 for (j=0;j<38;j=j+2) begin
                     lvdsbitsout[14*(i+2+j) +:12] <= lvdsbitsout[14*(i+j) +:12]; // move what was in first 2 into second 2
@@ -169,7 +170,7 @@ always @ (posedge clklvds) begin
                 end
             end
             else begin
-                lvdsbitsout[0 +:12] <= samplevalue[0]; // every first bit of chan 0
+                lvdsbitsout[0 +:12] <= samplevalue2[0]; // every first bit of chan 0
             end
             if (downsamplecounter[downsample_sync]) begin
                 for (j=0;j<39;j=j+1) begin
@@ -202,8 +203,8 @@ always @ (posedge clklvds) begin
                     lvdsbitsout[14*(i+10) +:12] <= highressamplevalue[10+i][1+:12]; // shift left 1 bit, thus dividing by 2
                 end
                 else begin
-                    lvdsbitsout[14*(i+ 0) +:12] <= samplevalue[0 +i]; // just chan 0
-                    lvdsbitsout[14*(i+10) +:12] <= samplevalue[10+i]; // just chan 1
+                    lvdsbitsout[14*(i+ 0) +:12] <= samplevalue2[0 +i]; // just chan 0
+                    lvdsbitsout[14*(i+10) +:12] <= samplevalue2[10+i]; // just chan 1
                 end
                 lvdsbitsout[14*(i*2+20) +:12] <= lvdsbitsout[14*(i*2+0) +:12]; // move what was in first 10 into second 10, for each channel
                 lvdsbitsout[14*(i*2+21) +:12] <= lvdsbitsout[14*(i*2+1) +:12];
@@ -219,8 +220,8 @@ always @ (posedge clklvds) begin
                     lvdsbitsout[14*(i+10) +:12] <= highressamplevalue[5+i][2+:12]; // shift left 2 bits, thus dividing by 4
                 end
                 else begin
-                    lvdsbitsout[14*(i+ 0) +:12] <= samplevalue[ 0+2*i]; // every other bit of chan 0
-                    lvdsbitsout[14*(i+10) +:12] <= samplevalue[10+2*i]; // every other bit of chan 1
+                    lvdsbitsout[14*(i+ 0) +:12] <= samplevalue2[ 0+2*i]; // every other bit of chan 0
+                    lvdsbitsout[14*(i+10) +:12] <= samplevalue2[10+2*i]; // every other bit of chan 1
                 end
                 lvdsbitsout[14*(i+5 ) +:12] <= lvdsbitsout[14*(i+0 ) +:12]; // move what was in first 5 into second 5, for each channel
                 lvdsbitsout[14*(i+20) +:12] <= lvdsbitsout[14*(i+5 ) +:12];
@@ -242,8 +243,8 @@ always @ (posedge clklvds) begin
                     lvdsbitsout[14*(i+10) +:12] <= highressamplevalue[2+i][3+:12]; // would like to have divided by 10, but instead skip every 5th bit, and divide by 8
                 end
                 else begin
-                    lvdsbitsout[14*(i+ 0) +:12] <= samplevalue[ 0+5*i]; // every fifth bit of chan 0
-                    lvdsbitsout[14*(i+10) +:12] <= samplevalue[10+5*i]; // every fifth bit of chan 1
+                    lvdsbitsout[14*(i+ 0) +:12] <= samplevalue2[ 0+5*i]; // every fifth bit of chan 0
+                    lvdsbitsout[14*(i+10) +:12] <= samplevalue2[10+5*i]; // every fifth bit of chan 1
                 end
                 lvdsbitsout[14*(i+2 ) +:12] <= lvdsbitsout[14*(i+0 ) +:12]; // move what was in first 2 into second 2, for each channel
                 lvdsbitsout[14*(i+4 ) +:12] <= lvdsbitsout[14*(i+2 ) +:12];
@@ -287,8 +288,8 @@ always @ (posedge clklvds) begin
                 end
             end
             else begin
-                lvdsbitsout[14*0  +:12] <= samplevalue[ 0]; // every first bit of chan 0
-                lvdsbitsout[14*10 +:12] <= samplevalue[10]; // every first bit of chan 1
+                lvdsbitsout[14*0  +:12] <= samplevalue2[ 0]; // every first bit of chan 0
+                lvdsbitsout[14*10 +:12] <= samplevalue2[10]; // every first bit of chan 1
             end
             if (downsamplecounter[downsample_sync]) begin
                 for (j=0;j<9;j=j+1) begin

@@ -268,26 +268,27 @@ always @ (posedge clklvds) begin
          runt_reject=1'b0; // Track if we reject due to runt pulse in this clock cycle
          for (i=0;i<10;i=i+1) begin
          
-            // FIRST: Check if ANY sample exceeds the second threshold - if so, reject immediately (runt pulse rejection)
+            // FIRST: Check if ANY sample exceeds the second threshold - if so, reject (runt pulse rejection).
+            // Only flag it here: the reject itself is done after the loop, so that it also undoes what the checks below
+            // record for this clock (otherwise they would leave stale sample*_triggered bits and downsamplemergingcounter_triggered).
             if ( (channeltype_sync[0]==1'b0 || triggerchan_sync==1'b0) &&
                ( (samplevalue[ 0+i]<lowerthresh2_sync && !rising) || (samplevalue[ 0+i]>upperthresh2_sync && rising) ) ) begin
-               // Exceeded second threshold - reject and go back to state 1
-               `REJECT_RUNT
+               runt_reject=1'b1; // Exceeded second threshold - reject and go back to state 1
             end
             if ( (channeltype_sync[0]==1'b0 || triggerchan_sync==1'b1) &&
                ( (samplevalue[10+i]<lowerthresh2_sync && !rising) || (samplevalue[10+i]>upperthresh2_sync && rising) ) ) begin
-               `REJECT_RUNT
+               runt_reject=1'b1;
             end
             if ( (channeltype_sync[0]==1'b0 || triggerchan_sync==1'b0) &&
                ( (samplevalue[20+i]<lowerthresh2_sync && !rising) || (samplevalue[20+i]>upperthresh2_sync && rising) ) ) begin
-               `REJECT_RUNT
+               runt_reject=1'b1;
             end
             if ( (channeltype_sync[0]==1'b0 || triggerchan_sync==1'b1) &&
                ( (samplevalue[30+i]<lowerthresh2_sync && !rising) || (samplevalue[30+i]>upperthresh2_sync && rising) ) ) begin
-               `REJECT_RUNT
+               runt_reject=1'b1;
             end
 
-            // SECOND: Check if we passed the first threshold (runt rejection already handled above)
+            // SECOND: Check if we passed the first threshold (runt rejection is applied after the loop)
             if ( (channeltype_sync[0]==1'b0 || triggerchan_sync==1'b0) && // if in single channel mode OR triggering on channel 0
                ( (samplevalue[ 0+i]<lowerthresh_sync && !rising) || (samplevalue[ 0+i]>upperthresh_sync && rising) ) ) begin // see if we pass
                firingsecondstep=1'b1;
@@ -320,6 +321,9 @@ always @ (posedge clklvds) begin
                   downsamplemergingcounter_triggered <= downsamplemergingcounter; // remember the downsample that caused this trigger
                end
             end
+         end
+         if (runt_reject) begin // after the loop, so these assignments win over the ones made in it
+            `REJECT_RUNT
          end
          if (firingsecondstep && !runt_reject) begin // we decided we passed, and didn't reject due to runt pulse in same clock cycle
             if (trigger_holdoff_counter >= trigger_holdoff_sync) begin // require holdoff to be met
