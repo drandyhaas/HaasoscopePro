@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from usbs import *
 from board import *
 from pyqtgraph.Qt import QtCore
-from utils import find_longest_zero_stretch, oldbytes
+from utils import find_longest_zero_stretch, oldbytes, get_pwd
 from usbs import version
 from spi import spicommand, set_spi_mode
 
@@ -855,12 +855,16 @@ class HardwareController:
 
     def update_firmware(self, board_idx, verify_only=False, progress_callback=None):
         print(f"Starting firmware update on board {board_idx}...")
-        firmwarepath = "../adc board firmware/output_files/coincidence_auto.rpd"
-        if not os.path.exists(firmwarepath):
-            firmwarepath = "../../../adc board firmware/output_files/coincidence_auto.rpd"
-            if not os.path.exists(firmwarepath):
-                print("coincidence_auto.rpd was not found!")
-                return False, "Firmware file not found."
+        # Next to the software directory (in the repository, and in the release zips next to (OS)_HaasoscopeProQt), found
+        # from the application's directory, so it doesn't matter where it was started from; then the old guesses relative
+        # to the current directory.
+        firmware = os.path.join("adc board firmware", "output_files", "coincidence_auto.rpd")
+        candidates = [os.path.join(get_pwd(), "..", firmware), os.path.join("..", firmware),
+                      os.path.join("..", "..", "..", firmware)]
+        firmwarepath = next((path for path in candidates if os.path.exists(path)), None)
+        if firmwarepath is None:
+            print(f"coincidence_auto.rpd was not found! Looked in: {', '.join(os.path.abspath(p) for p in candidates)}")
+            return False, "Firmware file not found."
 
         starttime = time.time()
 
