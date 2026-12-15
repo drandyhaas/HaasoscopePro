@@ -567,7 +567,8 @@ class DataProcessor:
 
         return freq, abs(Y)
 
-    def calculate_measurements(self, x_data, y_data, vline, do_risetime_calc=False, use_edge_fit=True, channel_index=None, needs_freq=True):
+    def calculate_measurements(self, x_data, y_data, vline, do_risetime_calc=False, use_edge_fit=True, channel_index=None,
+                               needs_freq=True, edge_from_data=False):
         """Calculates all requested measurements and returns fit results if requested.
 
         Args:
@@ -577,8 +578,13 @@ class DataProcessor:
             do_risetime_calc: Whether to calculate rise time
             use_edge_fit: If True, use edge-based fitting (works for any signal).
                          If False, use piecewise fitting (works for square waves).
-            channel_index: Index of the channel being measured (if None, uses activexychannel)
+            channel_index: Index of the channel being measured (if None, uses activexychannel); for a math channel, the
+                         channel it is calculated from. Its board's trigger edge and threshold are used (those of
+                         the board that triggers it, if it's triggered by another board).
             needs_freq: Whether to calculate frequency (expensive FFT operation). Defaults to True for backward compatibility.
+            edge_from_data: For a math channel: find the rise/fall time's edge where the signal crosses its own mid level
+                         nearest the trigger point, rather than the trigger threshold, in whichever direction it goes.
+                         The result is called "Risetime" or "Falltime" after the direction of the edge measured.
         """
         if len(y_data) < 2: return {}, None
         state = self.state
@@ -638,70 +644,40 @@ class DataProcessor:
             if use_edge_fit:
                 # New edge-based approach: find steep slope near trigger
                 measurements, fit_results = self._calculate_risetime_edge(
-                    x_data, y_data, vline, measurements
+                    x_data, y_data, vline, measurements, self.trigger_edge_board(board_index), edge_from_data
                 )
             else:
                 # Original piecewise approach for square waves
                 measurements, fit_results = self._calculate_risetime_piecewise(
-                    x_data, y_data, vline, measurements
+                    x_data, y_data, vline, measurements, self.trigger_edge_board(board_index), edge_from_data
                 )
 
         return measurements, fit_results
 
-    def _calculate_risetime_edge(self, x_data, y_data, vline, measurements):
-        """Calculate rise time by fitting a line to the steepest edge near the trigger point."""
-        state = self.state
-        fitwidth = (state.max_x - state.min_x) * state.fitwidthfraction
+    def trigger_edge_board(self, board_idx):
+        """The board whose trigger edge (and threshold) timed board board_idx's events: the board itself, or the board
+        that triggered it if it is triggered by another board."""
+        s = self.state
+        if s.doexttrig[board_idx] and 0 <= s.noextboard < s.num_board:
+            return s.noextboard
+        return board_idx
 
-        # Use "Falltime" for falling edges, "Risetime" for rising edges
-        time_label = "Falltime" if state.fallingedge[state.activeboard] else "Risetime"
-        error_label = f"{time_label} error"
+    @staticmethod
+    def _set_risetime_nan(measurements, rising):
+        time_label = "Risetime" if rising else "Falltime"
+        measurements[time_label] = math.nan
+        measurements[f"{time_label} error"] = math.nan
+        return measurements, None
 
-        # Get data around trigger point
-        xc = x_data[(x_data > vline - fitwidth) & (x_data < vline + fitwidth)]
-        yc = y_data[(x_data > vline - fitwidth) & (x_data < vline + fitwidth)]
-
-        if xc.size < 5:
-            measurements[time_label] = math.nan
-            measurements[error_label] = math.nan
-            return measurements, None
-
-        # Calculate signal min and max for edge validation using the FULL selected data
-        y_min = np.min(yc)
-        y_max = np.max(yc)
-        y_20_threshold = y_min + 0.2 * (y_max - y_min)
-        y_80_threshold = y_min + 0.8 * (y_max - y_min)
-
-        # Get the trigger threshold for filtering (use active board's triggerdelta)
-        hline_pos = (state.triggerlevel - 127) * state.yscale * 256
-        hline_threshold = hline_pos + state.triggerdelta[state.activeboard] * state.yscale * 256
-
-        # Find where the signal crosses the trigger threshold
-        # This narrows our search significantly
-        crossings = np.where(np.diff(np.sign(yc - hline_threshold)))[0]
-
-        if len(crossings) == 0:
-            # No crossing found, return NaN
-            measurements[time_label] = math.nan
-            measurements[error_label] = math.nan
-            return measurements, None
-
-        # Find crossing closest to vline
-        vline_idx = np.argmin(np.abs(xc - vline))
-        closest_crossing_idx = crossings[np.argmin(np.abs(crossings - vline_idx))]
-
-        # Define search region: scale with data size for faster signals
-        # Use 10% of data or at least 5 samples, whichever is larger
-        search_range = max(5, xc.size // 10)
-        search_start = max(0, closest_crossing_idx - search_range)
-        search_end = min(len(xc), closest_crossing_idx + search_range)
-
+    @staticmethod
+    def _find_steepest_edge(xc, yc, search_start, search_end, y_20_threshold, y_80_threshold, rising):
+        """Returns the 20%-80% part (x, y) of the steepest rising (or falling) edge that overlaps the search region,
+        or None if there is none."""
         # Find the steepest section that extends from at least 20% to at least 80%
         # Use variable window sizes to handle both fast and slow signals
         max_slope = 0
         best_x_fit = None
         best_y_fit = None
-        found_valid_edge = False
 
         # Try multiple window sizes from small to large
         # For very fast signals, allow smaller minimum windows
@@ -763,32 +739,80 @@ class DataProcessor:
                         coeffs = np.polyfit(x_fit_candidate, y_fit_candidate, 1)
                         slope = coeffs[0]
 
-                        # For rising trigger, find the largest positive slope
-                        # For falling trigger, find the most negative (smallest) slope
-                        if state.fallingedge[state.activeboard]:
-                            # Falling edge: look for most negative slope
-                            if max_slope == 0 or slope < max_slope:
-                                max_slope = slope
-                                best_x_fit = x_fit_candidate
-                                best_y_fit = y_fit_candidate
-                                found_valid_edge = True
-                        else:
-                            # Rising edge: look for most positive slope
-                            if slope > max_slope:
-                                max_slope = slope
-                                best_x_fit = x_fit_candidate
-                                best_y_fit = y_fit_candidate
-                                found_valid_edge = True
+                        # For a rising edge, find the largest positive slope;
+                        # for a falling edge, the most negative one
+                        if (slope > max_slope) if rising else (slope < max_slope):
+                            max_slope = slope
+                            best_x_fit = x_fit_candidate
+                            best_y_fit = y_fit_candidate
+
+        if best_x_fit is None:
+            return None
+        return best_x_fit, best_y_fit
+
+    def _calculate_risetime_edge(self, x_data, y_data, vline, measurements, board_idx, edge_from_data=False):
+        """Calculate rise time by fitting a line to the steepest edge near the trigger point, in the direction board
+        board_idx triggers on (the measured channel's board, or the board that triggers it)."""
+        state = self.state
+        fitwidth = (state.max_x - state.min_x) * state.fitwidthfraction
+        trigger_rising = not state.fallingedge[board_idx]
+
+        # Get data around trigger point
+        xc = x_data[(x_data > vline - fitwidth) & (x_data < vline + fitwidth)]
+        yc = y_data[(x_data > vline - fitwidth) & (x_data < vline + fitwidth)]
+
+        if xc.size < 5:
+            return self._set_risetime_nan(measurements, trigger_rising)
+
+        # Calculate signal min and max for edge validation using the FULL selected data
+        y_min = np.min(yc)
+        y_max = np.max(yc)
+        y_20_threshold = y_min + 0.2 * (y_max - y_min)
+        y_80_threshold = y_min + 0.8 * (y_max - y_min)
+
+        if edge_from_data:
+            # A math channel: the trigger threshold isn't in its units, so look for the edge at its own mid level
+            hline_threshold = (y_min + y_max) / 2
+        else:
+            # Get the trigger threshold for filtering (use that board's triggerdelta)
+            hline_pos = (state.triggerlevel - 127) * state.yscale * 256
+            hline_threshold = hline_pos + state.triggerdelta[board_idx] * state.yscale * 256
+
+        # Find where the signal crosses the trigger threshold
+        # This narrows our search significantly
+        crossings = np.where(np.diff(np.sign(yc - hline_threshold)))[0]
+
+        if len(crossings) == 0:
+            # No crossing found, return NaN
+            return self._set_risetime_nan(measurements, trigger_rising)
+
+        # Find crossing closest to vline
+        vline_idx = np.argmin(np.abs(xc - vline))
+        closest_crossing_idx = crossings[np.argmin(np.abs(crossings - vline_idx))]
+
+        # Define search region: scale with data size for faster signals
+        # Use 10% of data or at least 5 samples, whichever is larger
+        search_range = max(5, xc.size // 10)
+        search_start = max(0, closest_crossing_idx - search_range)
+        search_end = min(len(xc), closest_crossing_idx + search_range)
+
+        rising = trigger_rising
+        if edge_from_data:
+            # (and it may be inverted, so take the direction that edge goes in)
+            rising = bool(np.mean(yc[closest_crossing_idx + 1:search_end]) >
+                          np.mean(yc[search_start:closest_crossing_idx + 1]))
+        edge = self._find_steepest_edge(xc, yc, search_start, search_end, y_20_threshold, y_80_threshold, rising)
 
         # If no valid edge found, return NaN
-        if not found_valid_edge:
-            measurements[time_label] = math.nan
-            measurements[error_label] = math.nan
-            return measurements, None
+        if edge is None:
+            return self._set_risetime_nan(measurements, rising)
+
+        # Use "Falltime" for falling edges, "Risetime" for rising edges
+        time_label = "Risetime" if rising else "Falltime"
+        error_label = f"{time_label} error"
 
         # Use the best fit data found
-        x_fit = best_x_fit
-        y_fit = best_y_fit
+        x_fit, y_fit = edge
 
         try:
             # Linear fit: y = mx + b
@@ -846,26 +870,31 @@ class DataProcessor:
 
         return measurements, fit_results
 
-    def _calculate_risetime_piecewise(self, x_data, y_data, vline, measurements):
-        """Calculate rise time using the original piecewise function approach (for square waves)."""
+    def _calculate_risetime_piecewise(self, x_data, y_data, vline, measurements, board_idx, edge_from_data=False):
+        """Calculate rise time using the original piecewise function approach (for square waves), for an edge in the
+        direction board board_idx triggers on (the measured channel's board, or the board that triggers it)."""
         state = self.state
-
-        # Use "Falltime" for falling edges, "Risetime" for rising edges
-        time_label = "Falltime" if state.fallingedge[state.activeboard] else "Risetime"
-        error_label = f"{time_label} error"
+        falling = bool(state.fallingedge[board_idx])
 
         fitwidth = (state.max_x - state.min_x) * state.fitwidthfraction
         xc = x_data[(x_data > vline - fitwidth) & (x_data < vline + fitwidth)]
         yc = y_data[(x_data > vline - fitwidth) & (x_data < vline + fitwidth)]
 
         if xc.size < 10:
-            measurements[time_label] = math.nan
-            measurements[error_label] = math.nan
-            return measurements, None
+            return self._set_risetime_nan(measurements, not falling)
+
+        if edge_from_data:
+            # A math channel may be inverted: take the direction of the step in the fit window
+            quarter = xc.size // 4
+            falling = bool(np.mean(yc[-quarter:]) < np.mean(yc[:quarter]))
+
+        # Use "Falltime" for falling edges, "Risetime" for rising edges
+        time_label = "Falltime" if falling else "Risetime"
+        error_label = f"{time_label} error"
 
         # initial guess
         p0 = [np.max(yc), xc[xc.size // 2], 2 * state.nsunits, np.min(yc)]
-        if state.fallingedge[state.activeboard]: p0[2] *= -1
+        if falling: p0[2] *= -1
 
         with warnings.catch_warnings():
             try:
@@ -876,7 +905,7 @@ class DataProcessor:
 
                 top, slope, bot = popt[0], popt[2], popt[3]
                 risetime = state.nsunits * 0.6 * abs(top - bot) / slope
-                if state.fallingedge[state.activeboard]: risetime *= -1 # since we call it "Falltime" now in the label
+                if falling: risetime *= -1 # since we call it "Falltime" now in the label
                 risetimeerr = state.nsunits * 0.6 * 4 * abs(top - bot) * perr[2] / (slope * slope)
 
                 measurements[time_label] = risetime
