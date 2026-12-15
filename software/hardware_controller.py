@@ -7,6 +7,7 @@ from board import *
 from pyqtgraph.Qt import QtCore
 from utils import find_longest_zero_stretch, oldbytes
 from usbs import version
+from spi import spicommand, set_spi_mode
 
 class HardwareControllerSignals(QtCore.QObject):
     critical_error_occurred = QtCore.pyqtSignal(str, str) # title, message
@@ -27,6 +28,14 @@ class HardwareController:
         self.got_exception = False
         self.ext_board_wait = 0.2  # seconds to wait for ext trig boards to finish an event a self-triggering board has
         self.missed_trigger_count = 0  # events an ext trig board didn't get
+        # LVDS phase calibration (start_phase_sweep / adjustclocks)
+        self.adc_pattern_on = [False] * self.num_board  # ADC sending its test pattern instead of samples
+        self.phasenbad_data = [[0] * 12 for _ in range(self.num_board)]  # data words with bit errors, per sweep step
+        self.sweep_after_reset = [True] * self.num_board  # the current sweep follows a PLL reset
+        self.sweep_skip_event = [False] * self.num_board  # don't use the next event for the sweep
+        self.board_temps = [None] * self.num_board  # latest temperature read by update_fan
+        self.cal_temps = [None] * self.num_board  # temperature at the last calibration
+        self.recenter_temp_step = 3.0  # re-center the LVDS phase when the temperature has changed this much (C)
 
     def setup_all_boards(self):
         success = True
@@ -135,33 +144,108 @@ class HardwareController:
                 #else: print(f"  Board {board} successfully locked to external clock")
 
     def pllreset(self, board_idx):
-        """Sends PLL reset and correctly updates the state to start the adjustclocks sequence."""
+        """Resets the board's PLLs, then starts the LVDS phase calibration (see start_phase_sweep)."""
         usb = self.usbs[board_idx]
         usb.send(bytes([5, 99, 99, 99, 100, 100, 100, 100]))
         usb.recv(4)
         print(f"Pll reset sent to board {board_idx}")
+        self.state.phasecs[board_idx] = [[0] * 5 for _ in range(4)]
+        self.start_phase_sweep(board_idx, after_reset=True)
+
+    def start_phase_sweep(self, board_idx, after_reset=False):
+        """
+        Starts the LVDS phase calibration, which adjustclocks runs one step per event: it sweeps the capture phase over
+        one bit (12 steps of 104 ps) from where it is, then moves to the middle of the range without bit errors.
+
+        Without a PLL reset (after_reset False) this re-centers on the eye where it is now, e.g. after it moved with
+        temperature. A PLL reset also interrupts the ADC's sample clock (the ADC's ADF4350 synthesizer takes its
+        reference from the FPGA's PLL), so that is only done at start-up, when asked for, or if no eye is found.
+
+        During the sweep the ADC sends its test pattern, so that the data lanes are checked as well, not only the
+        clock and strobe lanes: their eyes are offset from each other by a step or two.
+        """
+        usb = self.usbs[board_idx]
         s = self.state
         if all(x == -10 for x in s.plljustreset): s.depth_before_pllreset = s.expect_samples  # make sure we're the first board doing pllreset
-        s.phasecs[board_idx] = [[0] * 5 for _ in range(4)]
         s.plljustresetdir[board_idx] = 1
         s.phasenbad[board_idx] = [0] * 12
+        self.phasenbad_data[board_idx] = [0] * 12
+        self.sweep_after_reset[board_idx] = after_reset
         s.expect_samples = 1000
         s.dodrawing = False
 
-        # Only do real pllreset for real boards. It breaks the dummy server!
-        s.plljustreset[board_idx] = -2 if hasattr(usb,"socket_addr") else 0 # CRITICAL: This starts the calibration
+        # Only do real calibration for real boards. It breaks the dummy server!
+        if hasattr(usb, "socket_addr"):
+            s.plljustreset[board_idx] = -2
+            return
+        self.set_adc_test_pattern(board_idx, True)
+        self.sweep_skip_event[board_idx] = True  # the next event may have been taken before the pattern was on
+        s.plljustreset[board_idx] = 0 # CRITICAL: This starts the calibration
 
-    def adjustclocks(self, board, nbadclkA, nbadclkB, nbadclkC, nbadclkD, nbadstr, main_window):
+    BAD_STEP_ERRORS = 10  # a sweep step with this many errors (clock/strobe + data words) counts as bad
+
+    @classmethod
+    def best_phase(cls, errs):
         """
-        The feedback loop that adjusts clock phases based on bad signal counts,
-        run immediately after a PLL reset.
+        Picks the capture phase from the errors measured at each of the 12 sweep steps (one bit, circular): the step
+        furthest from any bad step, with ties broken by fewer errors on the steps around it (so in a 2-step window it
+        leans away from the worse edge). Returns (step, distance to the nearest bad step); distance 0 if no step is
+        clean. Measured eyes clean on all lanes are only 2 to 4 steps wide, so this must not demand a minimum width.
+        """
+        n = len(errs)
+        bad = [i for i in range(n) if errs[i] >= cls.BAD_STEP_ERRORS]
+        if not bad: return 0, n
+        def dist(i): return min(min((i - b) % n, (b - i) % n) for b in bad)
+        def around(i): return errs[(i - 1) % n] + errs[(i + 1) % n] + 0.5 * (errs[(i - 2) % n] + errs[(i + 2) % n])
+        best = max(range(n), key=lambda i: (dist(i), -around(i)))
+        return best, dist(best)
+
+    def set_adc_test_pattern(self, board_idx, on):
+        """
+        Switches the ADC's LVDS output between its samples and its user-defined test pattern (PAT_SEL register,
+        ACT_PAT=1, with the default pattern values). The pattern repeats every 4 RAM addresses, so bit errors show
+        up as differences between addresses (see DataProcessor.pattern_errors).
+        """
+        usb = self.usbs[board_idx]
+        if hasattr(usb, "socket_addr"): return
+        set_spi_mode(usb, 0)
+        spicommand(usb, "PAT_SEL", 0x02, 0x05, 0x12 if on else 0x02, False)
+        self.adc_pattern_on[board_idx] = on
+
+    def recenter_if_temperature_changed(self):
+        """
+        Re-centers the LVDS capture phase of any board whose temperature changed by recenter_temp_step or more since
+        its last calibration, since the eye moves with temperature. Uses the temperatures update_fan last read.
+        """
+        s = self.state
+        if s.paused or any(x > -10 for x in s.plljustreset) or s.lvds_calibration_active: return
+        for board in range(self.num_board):
+            t, t_cal = self.board_temps[board], self.cal_temps[board]
+            if t is None: continue
+            if t_cal is None:  # calibrated before the first temperature reading: start from here
+                self.cal_temps[board] = t
+                continue
+            if abs(t - t_cal) >= self.recenter_temp_step:
+                print(f"Board {board}: temperature {t_cal:.1f} -> {t:.1f} C since its LVDS calibration, re-centering")
+                self.start_phase_sweep(board)
+
+    def adjustclocks(self, board, nbadclkA, nbadclkB, nbadclkC, nbadclkD, nbadstr, main_window, nbaddata=0):
+        """
+        The feedback loop that adjusts clock phases based on bad signal counts, one step per event, after
+        start_phase_sweep (or pllreset). nbaddata is the number of data words with bit errors (from the test pattern).
         """
         s = self.state
         plloutnum, plloutnum2 = 0, 1  # clklvds and clklvdsout
 
+        if self.sweep_skip_event[board]:
+            # (a sweep started between events can find the board already armed: that data has no test pattern)
+            self.sweep_skip_event[board] = False
+            return
+
         if 0 <= s.plljustreset[board] < 12:  # Phase sweep to find good range
             nbad = nbadclkA + nbadclkB + nbadclkC + nbadclkD + nbadstr
             s.phasenbad[board][s.plljustreset[board]] += nbad
+            self.phasenbad_data[board][s.plljustreset[board]] += nbaddata
             self.do_phase(board, plloutnum, (s.plljustresetdir[board] == 1), pllnum=0, quiet=True)
             self.do_phase(board, plloutnum2, (s.plljustresetdir[board] == 1), pllnum=0, quiet=True)
             s.plljustreset[board] += s.plljustresetdir[board]
@@ -173,11 +257,24 @@ class HardwareController:
             self.do_phase(board, plloutnum2, (s.plljustresetdir[board] == 1), pllnum=0, quiet=True)
 
         elif s.plljustreset[board] == -1:  # End of sweep, now analyze and set the optimal phase
-            #print(f"Board {board} clkstr errors per phase step: {s.phasenbad[board]}")
-            start, length = find_longest_zero_stretch(s.phasenbad[board], True)
-            print(f"Found good pll phase range for board {board}: starting at {start} for {length} steps.")
+            clkstr, data = s.phasenbad[board], self.phasenbad_data[board]
+            errs = [a + b for a, b in zip(clkstr, data)]
+            if min(data) >= self.BAD_STEP_ERRORS and min(clkstr) < self.BAD_STEP_ERRORS:
+                # the data lanes never matched the test pattern at any phase: the pattern check doesn't work in this
+                # mode, so fall back to the clock and strobe lanes alone
+                print(f"Board {board}: data lanes never matched the ADC test pattern, using the clock/strobe lanes only")
+                errs = list(clkstr)
+            best, margin = self.best_phase(errs)
+            print(f"Board {board} LVDS phase: step {best} of the sweep, {margin} steps from the nearest step with errors "
+                  f"(errors per step, clock/strobe: {clkstr}, data: {data})")
 
-            if length < 4:
+            if margin < 1:  # no step without errors
+                if not self.sweep_after_reset[board]:
+                    # re-centering found no eye: start over with a PLL reset
+                    print(f"Board {board}: no error-free phase range found, resetting the PLL")
+                    self.pllreset(board)
+                    return
+                self.set_adc_test_pattern(board, False)
                 error_title = "PLL Calibration Failed"
                 error_message = (f"Board {board} failed PLL calibration.\n\n"
                                  "This is often a hardware or power supply issue. "
@@ -188,11 +285,15 @@ class HardwareController:
                     s.plljustreset[board] = -10  # End calibration
                     return
 
-            # Go to the middle of the good range
-            n_steps = start + length // 2 + 1
-            for i in range(n_steps):
-                self.do_phase(board, plloutnum, 1, pllnum=0, quiet=True) #(i != n_steps - 1))
-                self.do_phase(board, plloutnum2, 1, pllnum=0, quiet=True) #(i != n_steps - 1))
+            # Go there. The eye repeats every bit (12 steps), so of the equivalent positions take the one nearest
+            # where the sweep started (step 0): re-centering then only moves the sampling point by the drift, not by
+            # whole bits, which would shift this board's data in time.
+            center = (best + 6) % 12 - 6
+            n_steps = center + 1  # the sweep ended one step below where it started
+            for i in range(abs(n_steps)):
+                self.do_phase(board, plloutnum, n_steps > 0, pllnum=0, quiet=True)
+                self.do_phase(board, plloutnum2, n_steps > 0, pllnum=0, quiet=True)
+            self.set_adc_test_pattern(board, False)  # back to real data for the rest
             s.plljustreset[board] -= 1
 
         elif s.plljustreset[board] == -2:  # Second to last step
@@ -202,6 +303,7 @@ class HardwareController:
         elif s.plljustreset[board] == -3:  # Final step for the current board
             # Mark this board as finished
             s.plljustreset[board] = -10
+            self.cal_temps[board] = self.board_temps[board]  # re-center when the temperature has moved away from this
             #print(f"PLL calibration for board {board} is complete.")
 
             # After PLL reset completes, ensure all ext-trig boards are locked to external clock
@@ -243,6 +345,8 @@ class HardwareController:
         for board_idx in range(self.num_board):
             adc_temp, board_temp = gettemps(self.usbs[board_idx])
             #print("Got temps adc board", adc_temp, board_temp)
+            if 1 < adc_temp < 125:  # (a failed read gives 0, and dummy-server boards read 489 C)
+                self.board_temps[board_idx] = adc_temp  # the LVDS eye moves with this (see recenter_if_temperature_changed)
             fanpwm = 0 # off
             if adc_temp>30: fanpwm = 185 # low
             if adc_temp>40: fanpwm = 195 # medium
@@ -445,6 +549,8 @@ class HardwareController:
                 tt = 3
         elif state.doextsmatrig[board_idx] > 0:
             tt = 5
+        if state.plljustreset[board_idx] > -10:
+            tt = 4  # calibrating the LVDS phase: capture right away, don't wait for a trigger (the data is a test pattern)
 
         is_two_channel = state.dotwochannel[board_idx]
 
