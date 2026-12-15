@@ -106,7 +106,7 @@ module command_processor (
 
 );
 
-integer version = 32, version_minor = 3; // firmware versions
+integer version = 33, version_minor = 0; // firmware versions (software 33.x works with firmware 33; the minor version stays 0)
 
 // these first 10 debugout's go to LEDs on the board
 assign debugout[0] = clkswitch;

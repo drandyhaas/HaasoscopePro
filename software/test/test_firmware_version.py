@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
-Checks that the firmware version the software says it comes with (ScopeState.firmware_in_software) is the one in the
-firmware source (`version` and `version_minor` in command_processor.v). The software offers boards with older firmware
-an update to the firmware file in the repository, so the two must change together when the firmware is rebuilt.
+Checks the version convention: software 33.x works with firmware 33, and comes with it. So the firmware version in the
+firmware source (`version` in command_processor.v, whose `version_minor` stays 0) must be the software's major version
+(ScopeState.softwareversion, from which ScopeState.firmware_in_software is taken). The software offers boards with
+older firmware the firmware file in the repository, so the two must change together.
 
 Usage (from the software directory):  python test/test_firmware_version.py   (or: python -m pytest test/test_firmware_version.py)
 """
@@ -26,10 +27,14 @@ def firmware_source_version():
 
 
 def test_firmware_version_matches_source():
-    in_software = tuple(ScopeState(1, 2).firmware_in_software)
-    in_source = firmware_source_version()
-    assert in_software == in_source, (f"scope_state.py says the software comes with firmware {in_software}, but "
-                                      f"command_processor.v is version {in_source}: update firmware_in_software")
+    state = ScopeState(1, 2)
+    version, minor = firmware_source_version()
+    assert isinstance(state.softwareversion, str), "softwareversion must be text (as a number, 33.10 would be 33.1)"
+    assert state.firmware_in_software == int(state.softwareversion.split(".")[0])
+    assert version == state.firmware_in_software, (
+        f"software {state.softwareversion} must come with firmware {state.firmware_in_software}, but "
+        f"command_processor.v is version {version}: change one of them")
+    assert minor == 0, f"version_minor in command_processor.v is {minor}: firmware has no minor versions (keep it 0)"
 
 
 def test_firmware_file_present():

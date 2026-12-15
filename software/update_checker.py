@@ -15,9 +15,7 @@ class UpdateChecker(QObject):
 
     def __init__(self, current_version, ignore_file=None):
         super().__init__()
-        # (as text with two decimals: a version given as the number 32.10 must not become "32.1", which would compare as
-        # older than release 32.10)
-        self.current_version = f"{current_version:.2f}" if isinstance(current_version, float) else str(current_version)
+        self.current_version = str(current_version)
         # In the user's home directory: the current directory depends on how the program was started, and the
         # application's directory may not be writable. (Older versions used the current directory; that file is still
         # read.)

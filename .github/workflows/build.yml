@@ -3,7 +3,7 @@
 #
 # - On a pull request that changes the build, and when started by hand (Actions > Build > Run workflow): the zips are
 #   kept as the run's artifacts for a few weeks.
-# - On pushing a tag such as 32.03-beta: also makes a DRAFT release with the zips. Publishing that draft (on the
+# - On pushing a tag such as 33.0-beta: also makes a DRAFT release with the zips. Publishing that draft (on the
 #   Releases page) is what makes the software offer the update to everyone at their next start, so check it first.
 #   The tag, without any "-beta" ending, must be the software version (softwareversion in software/scope_state.py).
 
@@ -70,7 +70,7 @@ jobs:
       - name: Check the version numbers
         run: |
           python test/test_firmware_version.py
-          version=$(python -c "from scope_state import ScopeState; print(f'{ScopeState(1, 2).softwareversion:.2f}')")
+          version=$(python -c "from scope_state import ScopeState; print(ScopeState(1, 2).softwareversion)")
           echo "software version $version"
           if [ "${{ github.ref_type }}" = tag ]; then
             tag="${{ github.ref_name }}"

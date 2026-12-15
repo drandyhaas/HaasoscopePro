@@ -24,14 +24,15 @@ See this [YouTube Playlist](https://www.youtube.com/playlist?list=PLB1iz3MRh5DiK
 
 ## Software and firmware versions
 
-- "main" branch currently has v32 firmware and software
+- "main" branch currently has v33 firmware and software
+- Software 33.x works with firmware 33 (the software's major version is the firmware version it works with, and comes with)
 - "v32_test" branch: new development is happening here
 - old: "v29" branch has v29 firmware and adds more software features
 - old: "v27" branch has v27 firmware that shipped with the first round of units
 
 To use a different branch, do <code>git pull && git checkout "branchname"</code>.
 For v30+ you can [download a release](https://github.com/drandyhaas/HaasoscopePro/releases) zip file for your platform (Windows, Mac, Linux).
-Then run the new software. At startup it offers to update boards that have older firmware than the one it comes with (you can also do it any time with the "Update firmware" menu item); afterwards restart the software, and power cycle boards whose firmware was older than v29 (newer ones reload the firmware automatically).
+Then run the new software. At startup it offers to update boards that have older firmware than the one it works with (you can also do it any time with the "Update firmware" menu item); afterwards restart the software, and power cycle boards whose firmware was older than v29 (newer ones reload the firmware automatically). For a board with newer firmware, it offers to get the newer software, or to install its own firmware (a downgrade).
 The software also checks at startup whether a newer release is available, and offers to open its download page.
 
 ## Quick start for Windows / Mac (M1+) / Linux (Ubuntu)
@@ -72,8 +73,8 @@ The software also checks at startup whether a newer release is available, and of
 
 ## Making a release
 
-1) Set <code>softwareversion</code> in [software/scope_state.py](software/scope_state.py) to the new version, e.g. 32.03. If the firmware changed, also commit its new <code>adc board firmware/output_files/coincidence_auto.rpd</code> and set <code>firmware_in_software</code> next to it to the firmware's <code>version</code> and <code>version_minor</code> (from command_processor.v; [a test](software/test/test_firmware_version.py) checks them).
-2) Merge it to main, then tag main with the version and push the tag: <code>git tag 32.03-beta && git push origin 32.03-beta</code> (the tag, without its "-beta" ending, must be the software version).
+1) Set <code>softwareversion</code> in [software/scope_state.py](software/scope_state.py) to the new version, e.g. "33.1". If the firmware changed, it gets the next major version, and so does the software: set <code>version</code> in command_processor.v to e.g. 34 (<code>version_minor</code> stays 0), rebuild it, commit its <code>output_files</code> (the software installs <code>coincidence_auto.rpd</code>), and make the software version "34.0" ([a test](software/test/test_firmware_version.py) checks that they agree).
+2) Merge it to main, then tag main with the version and push the tag: <code>git tag 33.1-beta && git push origin 33.1-beta</code> (the tag, without its "-beta" ending, must be the software version).
 3) The [Build workflow](.github/workflows/build.yml) then builds and tests the Windows, Mac and Linux zips and makes a draft release with them. Try them, edit the release notes, and publish it: from then on, the software offers the update to everyone when they start it, and the new software offers its firmware to their boards.
 
 ## Repository structure
