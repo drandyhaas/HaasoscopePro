@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""
+Tests of the multi-board LVDS sync handling (lvds_sync, HardwareController) with fake boards: no hardware needed.
+
+  decode       the phase detector replies of firmware 33 (and before) decode to their ticks and counts
+  compensate   a step of a board's c1 is undone on all clocks of the next board (and only there)
+  chainreset   a PLL reset resets the boards after it too, switches each back to the clock of the board before, in
+               order, undoes the steps of the board before it, and drops the LVDS trigger delay calibrations
+  clockcheck   a board that lost the clock of the board before is left alone until the clock is there, then reset
+               with the boards after it
+  calibrate    the per-hop calibration: readings must be new (counts one up), two in a row agree, a trigger arriving
+               close to the clock edge is caught on the other edge and measured again, and the boards' delays are the
+               sums of the hops' (also for another trigger board, from the hops already measured)
+  tot          the externally triggered boards get the trigger board's time over threshold
+
+Usage (from the software directory):
+    python test/test_lvds_sync.py
+"""
+
+import os
+import sys
+
+SOFTDIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, SOFTDIR)
+import lvds_sync  # noqa: E402
+from scope_state import ScopeState  # noqa: E402
+from hardware_controller import HardwareController  # noqa: E402
+
+results = []
+
+
+def check(name, ok, detail=""):
+    results.append(ok)
+    print(f"{'PASS' if ok else 'FAIL'} {name}" + (f": {detail}" if detail else ""))
+
+
+class FakeBoard:
+    """Replies to the commands the way a board does, as far as the clocks and the phase detectors go."""
+
+    def __init__(self, idx):
+        self.idx = idx
+        self.external = idx > 0  # running off the clock of the board before
+        self.clkbad1 = idx == 0  # (board 0 gets no clock from before)
+        self.sent, self.pending = [], b""
+        self.pd = {12: [0, 0], 13: [0, 0]}  # ticks (on both edges), count
+
+    def send(self, b):
+        b = bytes(b)
+        self.sent.append(b)
+        if b[0] == 6: return  # (a phase step: no reply)
+        reply = bytes(4)
+        if b[0] == 2 and b[1] == 5:
+            reply = bytes([0, 1 | 2 * self.external | 8 * self.clkbad1, 0, 0])
+        elif b[0] == 2 and b[1] in (12, 13):
+            t, c = self.pd[b[1]]
+            v = int(t) | (int(t) & 3) << 12 | (c & 3) << 14
+            if t != int(t): v = int(t + 0.5) | (int(t - 0.5) & 3) << 12 | (c & 3) << 14  # (the edges' counts differ)
+            reply = bytes([v & 255, v >> 8, 0, 0])
+        elif b[0] == 7:
+            self.external = not self.external
+        elif b[0] == 5:
+            self.external = False  # (a reset starts the PLL on the board's own oscillator)
+        self.pending += reply
+
+    def recv(self, n):
+        r, self.pending = self.pending[:n], self.pending[n:]
+        return r
+
+    def steps(self, counter):
+        """The net phase steps sent for a counter (0: all, 3: c1) since the list was cleared."""
+        return sum(1 if b[3] else -1 for b in self.sent if b[0] == 6 and b[1] == 0 and b[2] == counter)
+
+
+def make(n):
+    state = ScopeState(n, 2)
+    state.firmwareversion = [33] * n
+    boards = [FakeBoard(i) for i in range(n)]
+    hc = HardwareController(boards, state)
+    hc.use_external_clock = [b > 0 for b in range(n)]
+    return hc, state, boards
+
+
+def test_decode():
+    def enc(rising, falling, count): return bytes([rising & 255, (rising >> 8) | (falling & 3) << 4 | (count & 3) << 6, 0, 0])
+    ok = all(lvds_sync.decode_phase_diff(enc(r, r + d, c), 33) == (r + d / 2, c)
+             for r in (0, 1, 7, 255, 300, 4094) for d in (-1, 0, 1) for c in range(4) if r + d >= 0)
+    ok &= lvds_sync.decode_phase_diff(enc(10, 12, 1), 33) is None  # (counts two apart: not a measurement)
+    ok &= lvds_sync.decode_phase_diff(bytes([20, 21, 0, 0]), 32) == (20.5, None)
+    check("decode", ok)
+
+
+def test_compensate():
+    hc, state, boards = make(3)
+    for _ in range(3): hc.do_phase(0, 1, 1, 0, quiet=True)
+    hc.do_phase(0, 0, 1, 0, quiet=True)  # (c0: no effect on the next board)
+    hc.do_phase(1, 1, 0, 0, quiet=True)
+    ok = boards[0].steps(3) == 3 and boards[1].steps(0) == -3 and boards[1].steps(3) == -1 and boards[2].steps(0) == 1
+    ok &= state.clock_compensation == [0, -3, 1]
+    check("compensate", ok, f"compensation {state.clock_compensation}")
+
+
+def test_chainreset():
+    hc, state, boards = make(3)
+    for _ in range(2): hc.do_phase(0, 1, 1, 0, quiet=True)  # board 0's c1 two steps on, board 1 compensating
+    state.lvds_calibration_sets = {0: {1: 3.0, 2: 6.0}}
+    state.lvds_hops = {(0, 1): 3.0}
+    for b in boards: b.sent = []
+    hc.pllreset(1)
+    order = [(b.idx, i) for b in boards for i, c in enumerate(b.sent) if c[0] == 5]
+    ok = [b for b, _ in order] == [1, 2] and not any(c[0] == 5 for c in boards[0].sent)
+    ok &= boards[1].external and boards[2].external and hc.use_external_clock[1:] == [True, True]
+    ok &= state.clock_compensation[1] == -2 and boards[1].steps(0) == -2  # (undoing board 0's 2 steps again)
+    ok &= state.clock_compensation[2] == 0 and state.plljustreset[1] == 0 and state.plljustreset[2] == 0
+    ok &= state.lvds_calibration_sets == {} and state.lvds_hops == {}
+    # board 2 switched only after board 1 was reset and switched
+    t1 = next(i for i, c in enumerate(boards[1].sent) if c[0] == 7)
+    ok &= t1 > 0
+    check("chainreset", ok, f"resets {order}, compensation {state.clock_compensation}")
+
+
+def test_clockcheck():
+    hc, state, boards = make(3)
+    ok = hc.check_clock_chain()
+    boards[2].external, boards[2].clkbad1 = False, True  # its cable unplugged
+    ok &= not hc.check_clock_chain() and hc.clock_lost[2] and not any(c[0] == 5 for c in boards[2].sent)
+    ok &= not hc.check_clock_chain()  # (still waiting, no reset)
+    boards[2].clkbad1 = False  # plugged in again
+    ok &= not hc.check_clock_chain()
+    ok &= any(c[0] == 5 for c in boards[2].sent) and boards[2].external and not any(c[0] == 5 for c in boards[1].sent)
+    state.plljustreset = [-10] * 3
+    ok &= hc.check_clock_chain()
+    check("clockcheck", ok)
+
+
+def run_calibration(hc, state, boards, B, pd_values, max_events=60):
+    """Runs the calibration with trigger board B; pd_values(P, E, falling) gives (round trip, catch) ticks."""
+    n = len(boards)
+    state.doexttrig = [b != B for b in range(n)]
+    ok, _ = hc.calibrate_lvds_delays()
+    events = 0
+    while state.lvds_calibration_active and events < max_events:
+        E = state.doexttrigecho.index(True)
+        P = lvds_sync.echo_partner(B, E)
+        fwd = E > B
+        rt, catch = pd_values(P, E, state.lvds_falling[E][0 if fwd else 1])
+        sp, se = (12, 13) if fwd else (13, 12)
+        boards[P].pd[sp] = [rt, boards[P].pd[sp][1] + 1]
+        boards[E].pd[se] = [catch, boards[E].pd[se][1] + 1]
+        hc._lvds_calibration_step([True] * n)
+        events += 1
+    return events
+
+
+def test_calibrate():
+    hc, state, boards = make(3)
+    lvds_sync.CATCH_CONSTANT_NS = {True: 12.0, False: 12.0}
+    # hop 0->1: arrives 5 ns after the edge (wait 7.5, catch (7.5+12)/2.5 = 7.8 ticks); hop 1->2 arrives 1 ns after it
+    # (wait 11.5 on the rising edge; on the falling edge 5.25 + 6.25)
+    waits = {(0, 1): (7.5, 7.5), (1, 2): (11.5, 5.25 + 6.25), (2, 1): (6.0, 6.0), (1, 0): (6.5, 6.5)}
+
+    def pd(P, E, falling):
+        w = waits[(P, E)][1 if falling else 0]
+        return 20.0 + (1 if falling else 0), round((w + 12.0) / 2.5 * 2) / 2
+    events = run_calibration(hc, state, boards, 0, pd)
+    ok = not state.lvds_calibration_active and set(state.lvds_hops) == {(0, 1), (1, 2)}
+    ok &= state.lvds_falling[1] == [False, False] and state.lvds_falling[2] == [True, False]
+    h01, h12 = state.lvds_hops[(0, 1)], state.lvds_hops[(1, 2)]
+    ok &= abs(state.lvdstrigdelay[1] - lvds_sync.board_delay([h01])) < 1e-9
+    ok &= abs(state.lvdstrigdelay[2] - lvds_sync.board_delay([h01, h12])) < 1e-9
+    # each hop: the first reading has no count to compare with, then two agreeing ones; hop 1->2 again on the falling edge
+    ok &= events == 3 + 3 + 3
+    ok &= state.lvds_calibration_sets[0] == {1: state.lvdstrigdelay[1], 2: state.lvdstrigdelay[2]}
+    check("calibrate", ok, f"{events} events, hops {state.lvds_hops}, delays {state.lvdstrigdelay}")
+
+    # stale readings (count not moving on) don't count
+    hc2, state2, boards2 = make(2)
+    state2.doexttrig = [False, True]
+    hc2.calibrate_lvds_delays()
+    for _ in range(10):
+        boards2[0].pd[12] = [20, 1]
+        boards2[1].pd[13] = [8, 1]
+        hc2._lvds_calibration_step([True, True])
+    check("calibrate stale", state2.lvds_calibration_active and not state2.lvds_hops)
+
+    # another trigger board: from the hops measured if they are all known, else calibrating
+    state.doexttrig = [True, False, True]
+    restored = hc.restore_lvds_calibration(1)
+    check("calibrate restore missing", not restored)
+    run_calibration(hc, state, boards, 1, pd)
+    state.lvds_calibration_sets = {}
+    state.doexttrig = [False, True, True]
+    restored = hc.restore_lvds_calibration(0)
+    ok = restored and abs(state.lvdstrigdelay[2] - lvds_sync.board_delay([h01, h12])) < 1e-9
+    state.doexttrig = [True, True, False]
+    ok &= not hc.restore_lvds_calibration(2)  # (needs hop 2->1, which neither calibration measured)
+    check("calibrate restore from hops", ok)
+
+
+def test_tot():
+    hc, state, boards = make(3)
+    state.doexttrig = [True, False, True]
+    state.triggertimethresh = [1, 7, 3]
+    for b in boards: b.sent = []
+    hc.trigger_settings_changed(1)
+    tots = [[c[5] for c in b.sent if c[0] == 8] for b in boards]
+    check("tot", tots == [[7], [7], [7]], f"{tots}")
+
+
+if __name__ == "__main__":
+    test_decode()
+    test_compensate()
+    test_chainreset()
+    test_clockcheck()
+    test_calibrate()
+    test_tot()
+    print(f"{sum(results)} of {len(results)} passed")
+    sys.exit(0 if all(results) else 1)

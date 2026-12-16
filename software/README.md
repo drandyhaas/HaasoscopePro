@@ -129,6 +129,11 @@ When multiple boards are connected, the system automatically calibrates and comp
 
 **Manual calibration** is also available via **Calibration → Board LVDS delays** menu.
 
+The boards' clocks are chained too (each board runs off the clock of the board before): the software keeps every
+board's ADC samples in step when it adjusts a board's clocks, resets the boards after a board whose PLL it resets, and
+checks every few seconds that each board still gets the clock of the board before (e.g. after a sync cable was
+unplugged).
+
 For detailed technical information, see [EXTTRIG_ECHO_CALIBRATION.md](EXTTRIG_ECHO_CALIBRATION.md).
 
 ### Trigger Source Management

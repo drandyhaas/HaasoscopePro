@@ -2294,7 +2294,7 @@ class MainWindow(TemplateBaseClass):
 
         # Update state and send to hardware
         state.triggertimethresh[active_board] = tot_samples
-        self.controller.send_trigger_info(active_board)
+        self.controller.trigger_settings_changed(active_board)  # (and the boards it triggers, which take its value)
 
     def on_vline_holdoff_dragged(self, value):
         """Handle dragging of the holdoff line."""
@@ -3850,13 +3850,15 @@ class MainWindow(TemplateBaseClass):
         self.controller.pllreset(self.state.activeboard)
 
     def periodic_hardware_check(self):
-        """Every ~10 s: set the fans from the temperatures, and re-center the LVDS capture phase of boards whose
-        temperature has drifted since they were calibrated (the eye moves with temperature)."""
+        """Every ~10 s: set the fans from the temperatures, re-center the LVDS capture phase of boards whose
+        temperature has drifted since they were calibrated (the eye moves with temperature), and check that each board
+        still runs off the clock of the board before (and reset the PLLs from one that doesn't)."""
         if self.firmware_operation_in_progress: return
         self.controller.update_fan()
         autocalibrating = getattr(self, 'autocalib_collector', None) is not None or any(self.state.triggerautocalibration)
         if not autocalibrating:
             self.controller.recenter_if_temperature_changed()
+            if self.state.num_board > 1: self.controller.check_clock_chain()
 
     def tad_changed(self, value):
         self.state.tad[self.state.activeboard] = value
@@ -3981,6 +3983,8 @@ class MainWindow(TemplateBaseClass):
             self.controller.set_exttrig(active_board, True)
         elif old_doexttrig and not is_other_boards:
             self.controller.set_exttrig(active_board, False)
+        # (the externally triggered boards take the time over threshold of the board that triggers them)
+        self.controller.send_ext_trigger_info()
 
         # Update channel frame
         self.set_channel_frame()
@@ -3989,7 +3993,7 @@ class MainWindow(TemplateBaseClass):
         """Handle changes to time over threshold spinbox."""
         board = self.state.activeboard
         self.state.triggertimethresh[board] = value
-        self.controller.send_trigger_info(board)
+        self.controller.trigger_settings_changed(board)  # (and the boards it triggers, which take its value)
         self.update_trigger_spinbox_tooltip(self.ui.totBox, "Time over threshold required to trigger")
         # Update the visual TOT line
         self.plot_manager.draw_trigger_lines()

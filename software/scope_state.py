@@ -110,7 +110,6 @@ class ScopeState:
         self.distcorrsamp = 30
         self.noextboard = -1
         self.lvdstrigdelay = [0] * self.num_board
-        self.lastlvdstrigdelay = [0] * self.num_board
 
         # LVDS calibration state tracking
         self.lvds_calibration_active = False  # Whether calibration is currently running
@@ -120,6 +119,16 @@ class ScopeState:
         self.lvds_calibration_max_cycles = 50  # Maximum cycles to wait for stable measurement
         self.lvds_calibration_results = []  # Accumulated results for completed boards
         self.lvds_calibration_sets = {}  # Saved calibrations per trigger-source board: {trigger_board: {board: delay, ...}}
+        self.lvds_calibration_trigger_board = None  # the trigger board of the calibration running
+        # the LVDS trigger delay of each hop, from a board to its neighbour, in units of 2.5 ns: {(near, far): delay}
+        # (see lvds_sync; a board's delay is the sum over the hops from the trigger board to it)
+        self.lvds_hops = {}
+        # whether each board catches the trigger from the board before (index 0) and from the board after (index 1) on
+        # the falling edge of its clock, as the LVDS delay calibration decided (firmware 33 and later, see lvds_sync)
+        self.lvds_falling = [[False, False] for _ in range(self.num_board)]
+        # the net phase steps on all of a board's clocks (pllmain), that undo the steps of the board before's c1, which
+        # its PLL runs off (see HardwareController.do_phase)
+        self.clock_compensation = [0] * self.num_board
 
         # PLL reset and phase variables
         self.plljustreset = [-10] * self.num_board
