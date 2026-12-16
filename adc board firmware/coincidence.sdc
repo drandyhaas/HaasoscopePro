@@ -48,9 +48,9 @@ set_false_path -from [get_registers command_processor:inst1|highres*]
 set_false_path -from [get_registers command_processor:inst1|downsample*]
 set_false_path -from [get_registers command_processor:inst1|clkout_ena]
 
-## can ignore
-set_false_path -from [get_registers triggerer:inst9|lvdsout_trig] -to [get_registers phase_detector:inst* ]
-set_false_path -from [get_registers triggerer:inst9|lvdsout_trig_b] -to [get_registers phase_detector:inst* ]
+## (The LVDS trigger outputs also start the phase detectors' measurements: that path, from c1 to c3 of the same PLL,
+## is timed as it is, so that the phase detector always catches the start at the same edge of c3, in every build. The
+## software steps c3 with c1, so the LVDS phase calibration doesn't change that. See phase_detector.v.)
 
 ## IO constraints
 set_max_delay -to [get_ports clk*] 10

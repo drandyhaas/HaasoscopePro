@@ -1,6 +1,6 @@
 BLOCK		START ADDRESS		END ADDRESS
 
-Page_0		0x00000000		0x000781C8
+Page_0		0x00000000		0x000792F1
 
 
 Configuration device: EP4CE30
@@ -10,6 +10,6 @@ Quad-Serial configuration device dummy clock cycle: 8
 
 Notes:
 
-- Data checksum for this conversion is 0x19F858EA
+- Data checksum for this conversion is 0x19EA7D93
 
 - All the addresses in this file are byte addresses
