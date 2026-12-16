@@ -314,6 +314,17 @@ def trigger_threshold(state, board_idx):
     return (16 * (setting - 128) + 8) * 16 * state.yscale
 
 
+def lvds_coarse_words(state, board_idx):
+    """
+    The whole RAM words by which HardwareController.send_trigger_info moves an externally triggered board's trigger
+    position, to make up for the delay of the trigger reaching it over LVDS (lvdstrigdelay, in units of 8 samples at
+    the full rate, 2.5 ns). A word is a clock of samples, 40 samples at the full rate (times the downsample factor),
+    in either channel mode: in two-channel mode it holds 20 samples of each channel. The software makes up the rest
+    of the delay (DataProcessor._calculate_downsample_offset).
+    """
+    return int(8 * state.lvdstrigdelay[board_idx] / 40 / state.downsamplefactor)
+
+
 # #############################################################################
 # DataProcessor Class
 # #############################################################################
@@ -430,15 +441,16 @@ class DataProcessor:
 
         if state.doexttrig[board_idx]:
             factor = 2 if state.dotwochannel[board_idx] else 1
-            offset -= int(state.toff[board_idx] / state.downsamplefactor / factor)
-
-            # Residual LVDS delay compensation (firmware does coarse correction in 40-sample chunks)
-            # Total correction needed (in full-rate ADC samples)
-            total_lvds_correction = 8 * state.lvdstrigdelay[board_idx] / state.downsamplefactor
-            # What firmware already applied (in full-rate ADC samples, accounting for quantization and two-channel mode)
-            fw_lvds_correction = 40 * factor * int(8 * state.lvdstrigdelay[board_idx] / 40 / state.downsamplefactor / factor)
-            # Software applies the fine residual (in per-channel samples for two-channel mode)
-            offset -= int((total_lvds_correction - fw_lvds_correction) / factor)
+            # The board's trigger time offset (toff, in samples at the full rate) and the part of its LVDS trigger delay
+            # (8 samples at the full rate per unit) that the firmware's whole words leave (lvds_coarse_words), in
+            # samples of the channel as stored: rounded once, to the nearest sample. (Each was rounded down before, so
+            # when downsampling the board sat up to two samples off. The firmware moves whole words in both channel
+            # modes: taking it as pairs of words in two-channel mode put such a board a word off when it moves an odd
+            # number.)
+            lvds_rest = (8 * state.lvdstrigdelay[board_idx]
+                         - 40 * state.downsamplefactor * lvds_coarse_words(state, board_idx))
+            ext_offset = (state.toff[board_idx] + int(lvds_rest)) / state.downsamplefactor / factor
+            offset -= math.floor(ext_offset + 0.5)
 
         return int(offset)
 
