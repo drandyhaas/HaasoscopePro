@@ -103,8 +103,9 @@ class ScopeState:
         self.sample_triggered = [0] * self.num_board
         self.triggerphase = [0] * self.num_board
         self.downsamplemergingcounter = [0] * self.num_board
-        self.distcorr = [0] * self.num_board
-        self.totdistcorr = [0] * self.num_board
+        self.distcorr = [None] * self.num_board  # trigger stabilizer: each board's shift in time this event (or None)
+        self.totdistcorr = [0] * self.num_board  # and the shift on its time axis (see DataProcessor._apply_board_stabilizer)
+        self.extra_trig_correction = 0.0  # the extra trigger stabilizer's shift of the drawn traces (see PlotManager.update_plots)
         self.distcorrtol = 3.0
         self.distcorrsamp = 30
         self.noextboard = -1
