@@ -11,10 +11,16 @@ class UpdateChecker(QObject):
     """
     update_available = pyqtSignal(str, str, str)  # (current_version, latest_version, release_url)
 
-    def __init__(self, current_version, ignore_file=".haasoscope_pro_update_ignore"):
+    IGNORE_FILE_NAME = ".haasoscope_pro_update_ignore"
+
+    def __init__(self, current_version, ignore_file=None):
         super().__init__()
         self.current_version = str(current_version)
-        self.ignore_file = ignore_file
+        # In the user's home directory: the current directory depends on how the program was started, and the
+        # application's directory may not be writable. (Older versions used the current directory; that file is still
+        # read.)
+        self.ignore_file = ignore_file or os.path.join(os.path.expanduser("~"), self.IGNORE_FILE_NAME)
+        self.legacy_ignore_files = [] if ignore_file else [self.IGNORE_FILE_NAME]
 
     def check_for_updates(self):
         """Check for updates in a background thread (non-blocking)"""
@@ -72,16 +78,16 @@ class UpdateChecker(QObject):
         Check if a specific version has been ignored by the user.
         Returns True if the version is in the ignore file.
         """
-        if not os.path.exists(self.ignore_file):
-            return False
-
-        try:
-            with open(self.ignore_file, 'r') as f:
-                ignored_versions = [line.strip() for line in f.readlines()]
-                return version in ignored_versions
-        except Exception as e:
-            print(f"Error reading ignore file: {e}")
-            return False
+        for ignore_file in [self.ignore_file] + self.legacy_ignore_files:
+            if not os.path.exists(ignore_file):
+                continue
+            try:
+                with open(ignore_file, 'r') as f:
+                    if version in [line.strip() for line in f.readlines()]:
+                        return True
+            except Exception as e:
+                print(f"Error reading ignore file {ignore_file}: {e}")
+        return False
 
     def ignore_version(self, version):
         """

@@ -354,6 +354,7 @@ set_instance_assignment -name IO_STANDARD LVDS -to lvdsin_clk
 set_instance_assignment -name IO_STANDARD LVDS -to lvdsin_trig
 set_instance_assignment -name IO_STANDARD LVDS -to lvdsout_clk
 set_instance_assignment -name IO_STANDARD LVDS -to lvdsout_trig
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to lvdsout_trig
 set_location_assignment PIN_G21 -to lvdsin_clk
 set_location_assignment PIN_G22 -to "lvdsin_clk(n)"
 set_location_assignment PIN_D21 -to lvdsin_trig
@@ -370,6 +371,7 @@ set_instance_assignment -name IO_STANDARD LVDS -to lvdsin_spare
 set_instance_assignment -name IO_STANDARD LVDS -to lvdsin_trig_b
 set_instance_assignment -name IO_STANDARD LVDS -to lvdsout_spare
 set_instance_assignment -name IO_STANDARD LVDS -to lvdsout_trig_b
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to lvdsout_trig_b
 set_location_assignment PIN_E21 -to lvdsin_spare
 set_location_assignment PIN_E22 -to "lvdsin_spare(n)"
 set_location_assignment PIN_F2 -to lvdsout_spare

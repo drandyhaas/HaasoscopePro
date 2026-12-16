@@ -9,8 +9,7 @@ import time
 from collections import deque
 import colorsys
 from scipy.signal import resample, resample_poly, filtfilt, savgol_filter
-from scipy.interpolate import interp1d
-from data_processor import find_crossing_distance
+from data_processor import find_crossing_distance, trigger_threshold, pulse_stabilizer_level, interleaving_doubles_rate
 from cursor_manager import CursorManager
 from heatmap_manager import HeatmapManager
 import math
@@ -62,6 +61,29 @@ def add_secondary_axis(plot_item, conversion_func, **axis_args):
     return axis
 
 
+def interleaved_trace(s, board_idx, xy_data, xydatainterleaved):
+    """
+    The trace of the oversampling pair of the even board board_idx, interleaved: (x, y).
+    The second board samples half a full-rate sample after the first (as the oversample alignment sets it up). Its
+    samples go on the first board's time axis, which has the board stabilizer's shift for this event (the second
+    board, triggered by the first or with it, has the same). At the full rate the two boards' samples alternate, at
+    twice the rate (they are also kept in xydatainterleaved[board_idx]). When downsampling the two boards' samples are
+    only half a full-rate sample apart, not half a sample as stored, so alternating them would draw a staircase: the
+    trace is then their average, at the time between them.
+    """
+    li = board_idx * s.num_chan_per_board
+    primary_x, primary_data = xy_data[li][0], xy_data[li][1]
+    secondary_data = xy_data[li + s.num_chan_per_board][1]
+    half_sample = 0.5 / s.nsunits / s.samplerate  # half a full-rate sample, in the axis' units
+    if interleaving_doubles_rate(s, board_idx):
+        xydatainterleaved[board_idx][0][0::2] = primary_x
+        xydatainterleaved[board_idx][0][1::2] = primary_x + half_sample
+        xydatainterleaved[board_idx][1][0::2] = primary_data
+        xydatainterleaved[board_idx][1][1::2] = secondary_data
+        return xydatainterleaved[board_idx][0].copy(), xydatainterleaved[board_idx][1].copy()
+    return primary_x + 0.5 * half_sample, 0.5 * (primary_data + secondary_data)
+
+
 # #############################################################################
 # PlotManager Class
 # #############################################################################
@@ -95,8 +117,9 @@ class PlotManager(pg.QtCore.QObject):
         self.nlines = state.num_board * state.num_chan_per_board
         self.current_vline_pos = 0.0
 
-        # Stabilized data for math channel calculations (after trigger stabilizers)
+        # Stabilized data for math channel calculations (after trigger stabilizers), with and without resampling
         self.stabilized_data = [None] * self.nlines
+        self.stabilized_data_noresamp = [None] * self.nlines
 
         # Cursor manager (will be initialized after linepens are created)
         self.cursor_manager = None
@@ -323,8 +346,26 @@ class PlotManager(pg.QtCore.QObject):
 
             self.time_changed()
 
+    def _fir_coefficients(self, board_idx):
+        """The FIR frequency response correction for a board's data at its native sample rate, or None.
+
+        Each mode has its own calibration, all taken at the full sample rate (downsample 0). At a lower rate
+        the same taps would act on other frequencies, so the correction applies only at the full rate.
+        """
+        s = self.state
+        if not s.fir_correction_enabled or s.downsamplefactor != 1:
+            return None
+        if s.dooversample[board_idx] and s.dointerleaved[board_idx]:
+            return s.fir_coefficients_interleaved  # interleaved waveform of the board pair (6.4 GS/s)
+        if s.dooversample[board_idx]:
+            return s.fir_coefficients_oversample[board_idx % 2]  # board N and board N+1 calibrated separately
+        if s.dotwochannel[board_idx]:
+            return s.fir_coefficients_twochannel  # 1.6 GS/s per channel
+        return s.fir_coefficients  # 3.2 GS/s
+
     def update_plots(self, xy_data, xydatainterleaved):
         """Updates all visible waveform plots with new data."""
+        self.state.extra_trig_correction = 0.0  # (set below, for SCPI, if the extra trigger stabilizer shifts the traces)
         if not self.state.dodrawing:
             return
         s = self.state
@@ -368,21 +409,16 @@ class PlotManager(pg.QtCore.QObject):
             # --- LOGIC FOR INTERLEAVED BOARDS ---
             else:
                 if li % 4 == 0:
-                    primary_data = xy_data[li][1]
-                    secondary_data = xy_data[li + s.num_chan_per_board][1]
-                    xydatainterleaved[board_idx][1][0::2] = primary_data
-                    xydatainterleaved[board_idx][1][1::2] = secondary_data
-
-                    x_interleaved = xydatainterleaved[board_idx][0]
-                    y_interleaved = xydatainterleaved[board_idx][1]
-
-                    # Interpolate to create a smooth, high-density trace
-                    xdatanew = np.linspace(x_interleaved.min(), x_interleaved.max(), len(x_interleaved))
-                    f_int = interp1d(x_interleaved, y_interleaved, kind='linear', bounds_error=False, fill_value=0.0)
-                    ydatanew = f_int(xdatanew)
+                    xdatanew, ydatanew = interleaved_trace(s, board_idx, xy_data, xydatainterleaved)
 
             if xdatanew is None:
                 continue  # Skip if no data for this line (e.g., secondary interleaved line)
+
+            # Apply frequency response correction (FIR filter) if enabled, at the native sample rate it was
+            # calibrated at: on resampled data the same taps would act on other frequencies
+            fir_coeffs = self._fir_coefficients(board_idx)
+            if fir_coeffs is not None:
+                ydatanew = filtfilt(fir_coeffs, [1.0], ydatanew)
 
             # Store non-resampled data (before doresamp) for math channel calculations
             processed_data_noresamp[li] = (xdatanew.copy(), ydatanew.copy())
@@ -409,13 +445,11 @@ class PlotManager(pg.QtCore.QObject):
         if s.extra_trig_stabilizer_enabled and s.noextboard != -1: # and s.downsamplefactor==1: # disable at less zoom?
             # Use the first channel of the noextboard for correction calculation
             noext_li = s.noextboard * s.num_chan_per_board
-            if s.dotwochannel: noext_li += s.triggerchan[s.noextboard]
+            if s.dotwochannel[s.noextboard]: noext_li += s.triggerchan[s.noextboard]
             if processed_data[noext_li] is not None:
                 xdatanew, ydatanew = processed_data[noext_li]
                 vline_time = self.otherlines['vline'].value()
-                hline_pos = (s.triggerlevel - 127) * s.yscale * 256
-                # Include triggerdelta in the threshold (per-board setting)
-                hline_threshold = hline_pos + s.triggerdelta[s.noextboard] * s.yscale * 256
+                hline_threshold = trigger_threshold(s, s.noextboard)  # where the firmware fires
 
                 fitwidth = (s.max_x - s.min_x)
                 xc = xdatanew[(xdatanew > vline_time - fitwidth) & (xdatanew < vline_time + fitwidth)]
@@ -439,25 +473,7 @@ class PlotManager(pg.QtCore.QObject):
                         # Find index closest to trigger position
                         trigger_idx = np.argmin(np.abs(xc - vline_time))
                         delta_threshold = s.triggerdelta[s.noextboard] * s.yscale * 256
-
-                        # Search forward for maximum (stops when data goes down by more than delta)
-                        edge_max = yc[trigger_idx]
-                        for i in range(trigger_idx, len(yc)):
-                            if yc[i] > edge_max:
-                                edge_max = yc[i]
-                            elif edge_max - yc[i] > delta_threshold:
-                                break
-
-                        # Search backward for minimum (stops when data goes up by more than delta)
-                        edge_min = yc[trigger_idx]
-                        for i in range(trigger_idx, -1, -1):
-                            if yc[i] < edge_min:
-                                edge_min = yc[i]
-                            elif yc[i] - edge_min > 0: # delta_threshold: # finding the min we just ask it to be about flat
-                                break
-
-                        threshold_to_use = (edge_min + edge_max) / 2.0
-                        #print(edge_max, edge_min)
+                        threshold_to_use = pulse_stabilizer_level(yc, trigger_idx, delta_threshold)
 
                     if xc.size > 1:
                         distcorrtemp = find_crossing_distance(yc, threshold_to_use, vline_time, xc[0], xc[1] - xc[0])
@@ -468,6 +484,7 @@ class PlotManager(pg.QtCore.QObject):
                             # No need to clamp the correction to stay within the limit, since it is starting fresh every time
                             # Store the correction to apply to all boards
                             extra_trig_correction = distcorrtemp
+                            s.extra_trig_correction = distcorrtemp
 
         # Second pass: apply correction and plot
         for li in range(self.nlines):
@@ -484,46 +501,18 @@ class PlotManager(pg.QtCore.QObject):
             else:
                 xdata_noresamp, ydata_noresamp = None, None
 
-            # Apply extra trig stabilizer correction to non-secondary boards
+            # Apply the extra trig stabilizer correction: the same shift for every board, so that they stay aligned
+            # with each other (also the two boards of an oversampling pair drawn side by side)
             if extra_trig_correction is not None:
-                is_oversample_secondary = s.dooversample[board_idx] and board_idx % 2 == 1
-                if not is_oversample_secondary:
-                    xdatanew = xdatanew - extra_trig_correction
-                    if xdata_noresamp is not None:
-                        xdata_noresamp = xdata_noresamp - extra_trig_correction
+                xdatanew = xdatanew - extra_trig_correction
+                if xdata_noresamp is not None:
+                    xdata_noresamp = xdata_noresamp - extra_trig_correction
 
             # Apply per-channel time skew offset
             time_skew_offset = s.time_skew[li] / s.nsunits  # Convert ns to current time units
             xdatanew = xdatanew + time_skew_offset
             if xdata_noresamp is not None:
                 xdata_noresamp = xdata_noresamp + time_skew_offset
-
-            # Apply frequency response correction (FIR filter) if enabled
-            if s.fir_correction_enabled:
-                # Determine which FIR coefficients to use
-                fir_coeffs = None
-
-                if s.dooversample[board_idx] and s.dointerleaved[board_idx]:
-                    # Interleaved oversampling mode: use interleaved coefficients (6.4 GHz)
-                    fir_coeffs = s.fir_coefficients_interleaved
-                elif s.dooversample[board_idx]:
-                    # Oversampling only (not interleaved): use board-specific coefficients
-                    # Board N uses oversample[0], Board N+1 uses oversample[1]
-                    if board_idx % 2 == 0:
-                        fir_coeffs = s.fir_coefficients_oversample[0]
-                    else:
-                        fir_coeffs = s.fir_coefficients_oversample[1]
-                elif s.dotwochannel[board_idx]:
-                    # Two-channel mode: use two-channel coefficients (1.6 GHz per channel)
-                    fir_coeffs = s.fir_coefficients_twochannel
-                else:
-                    # Non-oversampling, single-channel mode: use regular coefficients (3.2 GHz)
-                    fir_coeffs = s.fir_coefficients
-
-                if fir_coeffs is not None:
-                    ydatanew = filtfilt(fir_coeffs, [1.0], ydatanew)
-                    if ydata_noresamp is not None:
-                        ydata_noresamp = filtfilt(fir_coeffs, [1.0], ydata_noresamp)
 
             # Apply Savitzky-Golay polynomial filtering if enabled
             if s.polynomial_filtering_enabled:
@@ -1119,7 +1108,7 @@ class PlotManager(pg.QtCore.QObject):
             min_x, max_x = first_line_item.xData.min(), first_line_item.xData.max()
 
             board_idx = channel_idx // s.num_chan_per_board
-            num_points = s.expect_samples * 40 * (2 if s.dointerleaved[board_idx] else 1)
+            num_points = s.expect_samples * 40 * (2 if interleaving_doubles_rate(s, board_idx) else 1)
             # Account for doresamp - the stored lines are already resampled, so we need to match that resolution
             if s.doresamp[channel_idx]:
                 num_points *= s.doresamp[channel_idx]

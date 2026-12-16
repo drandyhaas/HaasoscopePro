@@ -28,22 +28,54 @@ def clkout_ena(usb, board, en: bool, doprint: bool = True):
     usb.send(bytes([2, 9, int(en), 0, 99, 99, 99, 99]))
     res = usb.recv(4)
     if doprint:
-        print(f"Clock out on board {board} now {bool(en)}, was {bool(res[0])}")
+        print(f"Clock out on board {board} now {bool(en)}, was {bool(res[0]) if res else 'unknown (no answer)'}")
+
+class FlashError(Exception):
+    """A flash erase, write or read that went wrong. The board keeps running the firmware it has (until it's powered
+    off), so the operation can be tried again."""
+
+
+FLASH_WRITE_REPLY = bytes([200, 0, 0, 0])  # the reply to each flash write
+FLASH_ERASE_REPLY = bytes([222, 0, 0, 0])  # the reply to the bulk erase
+# Firmware 33 also replies 201 to a write (223 to an erase) whose padding is wrong, which it doesn't do, and EE0000EE
+# to a flash command that the flash controller didn't finish, after which it resets the flash controller.
+
 
 def flash_erase(usb, doprint: bool = False):
-    """Sends the command to bulk erase the configuration flash."""
+    """Sends the command to bulk erase the configuration flash. Raises FlashError if the board doesn't confirm it."""
     usb.send(bytes([17, 0, 0, 0, 99, 100, 101, 102]))
     res = usb.recv(4)
     if doprint:
-        print(f"bulk erase got {res[0]}")
+        print(f"bulk erase got {res.hex()}")
+    if res != FLASH_ERASE_REPLY:
+        raise FlashError(f"the board's reply to the erase command was {res.hex() or 'nothing'}")
 
 def flash_busy(usb, doprint: bool = False) -> int:
-    """Checks the busy status of the configuration flash."""
+    """Checks the busy status of the configuration flash. Raises FlashError if the board doesn't answer."""
     usb.send(bytes([14, 13, 0, 0, 99, 99, 99, 99]))
     res = usb.recv(4)
     if doprint:
-        print(f"flash busy got {res[0]}")
+        print(f"flash busy got {res.hex()}")
+    if len(res) < 4:
+        raise FlashError("the board didn't answer whether the flash is busy")
     return res[0]
+
+def flash_resync(usb):
+    """After a flash command went wrong: waits until the board has dropped any partly received command (firmware
+    32.3 and later do after 0.5 s), throws away whatever replies are still coming, and checks that the board answers
+    again. Returns True if it does."""
+    time.sleep(0.7)
+    old_timeout = getattr(usb, "_recv_timeout", 1000)
+    usb.set_recv_timeout(250)
+    try:
+        for _ in range(100):  # (garbled commands can start a long readout)
+            if not usb.recv(65536):
+                break
+        usb.send(bytes([2, 0, 100, 100, 100, 100, 100, 100]))  # the firmware version
+        res = usb.recv(4)
+    finally:
+        usb.set_recv_timeout(old_timeout)
+    return len(res) == 4 and 0 < int.from_bytes(res, "little") < 1000000
 
 def reload_firmware(usb):
     """Commands the FPGA to reload its configuration from the flash memory."""
@@ -84,34 +116,56 @@ def flash_writeall_from_file(usb, filename: str, do_write: bool = True, progress
 
     Returns:
         The byte contents of the file that was read.
+
+    Raises:
+        FlashError: if a batch of writes still fails after FLASH_WRITE_ATTEMPTS tries. The board is then resynced and
+            answering, and still runs its old firmware (until it's powered off), so the update can be tried again.
     """
     with open(filename, 'rb') as f:
         all_bytes = f.read()
         print(f"Opened {filename} with length {len(all_bytes)} bytes.")
         if do_write:
-            for i, byte_val in enumerate(all_bytes):
-                addr2 = i // (256 * 256)
-                addr1 = (i // 256) % 256
-                addr0 = i % 256
-                # Write the byte but don't wait for an individual response to maximize speed.
-                flash_write(usb, addr2, addr1, addr0, byte_val, do_receive=False)
-
-                # The USB buffer is read in chunks to prevent overflow.
-                if (i + 1) % 1024 == 0:
-                    usb.recv(4 * 1024)
-                    if (i + 1) % (1024 * 50) == 0:
-                        print(f"Wrote byte {i + 1} / {len(all_bytes)}")
-                        if progress_callback:
-                            progress_callback(i + 1, len(all_bytes))
-
-            # Receive the final remaining responses.
-            remaining_bytes = len(all_bytes) % 1024
-            if remaining_bytes > 0:
-                usb.recv(4 * remaining_bytes)
+            for start in range(0, len(all_bytes), FLASH_WRITE_BATCH):
+                count = min(FLASH_WRITE_BATCH, len(all_bytes) - start)
+                for attempt in range(1, FLASH_WRITE_ATTEMPTS + 1):
+                    problem = _flash_write_batch(usb, all_bytes, start, count)
+                    if problem is None:
+                        break
+                    print(f"Writing flash bytes {start}-{start + count - 1} failed (try {attempt}): {problem}")
+                    # Rewriting the same bytes is fine for the flash. (The firmware never writes a garbled command.)
+                    if not flash_resync(usb):
+                        raise FlashError(f"{problem}, and then the board stopped answering")
+                else:
+                    raise FlashError(problem)
+                if (start + count) % (FLASH_WRITE_BATCH * 50) == 0:
+                    print(f"Wrote byte {start + count} / {len(all_bytes)}")
+                    if progress_callback:
+                        progress_callback(start + count, len(all_bytes))
             print(f"Finished writing {len(all_bytes)} bytes.")
             if progress_callback:
                 progress_callback(len(all_bytes), len(all_bytes))
     return all_bytes
+
+
+FLASH_WRITE_BATCH = 1024  # flash writes sent before their replies are read
+FLASH_WRITE_ATTEMPTS = 3
+
+def _flash_write_batch(usb, all_bytes: bytes, start: int, count: int):
+    """Writes all_bytes[start:start + count] to the flash at address start, and checks that the board confirmed every
+    byte. Returns None if it did, else what went wrong. Stops sending at the first short send, so that the board
+    doesn't get commands out of step."""
+    for i in range(start, start + count):
+        command = bytes([16, i // 65536, (i // 256) % 256, i % 256, reverse_bits(all_bytes[i]), 100, 101, 102])
+        sent = usb.send(command)
+        if sent != len(command):
+            return f"only {sent} of the 8 bytes of the write of byte {i} were sent"
+    res = usb.recv(4 * count)
+    for n in range(len(res) // 4):
+        if res[4 * n:4 * n + 4] != FLASH_WRITE_REPLY:
+            return f"the board's reply to the write of byte {start + n} was {res[4 * n:4 * n + 4].hex()}"
+    if len(res) != 4 * count:
+        return f"the board confirmed only {len(res) // 4} of {count} writes starting at byte {start}"
+    return None
 
 
 def flash_read(usb, byte3: int, byte2: int, byte1: int, do_receive: bool = True) -> int:
@@ -340,6 +394,17 @@ def clockused(usb, board: int, quiet: bool) -> int:
     else:
         if not quiet: print(f"Board {board} locked to internal clock")
         return False
+
+
+def pll_status(usb):
+    """The main PLL's status: dict(locked, external (running off the clock from the board before), clkbad0 (no
+    clock from its own oscillator), clkbad1 (no clock from the board before))."""
+    usb.send(bytes([2, 5, 0, 0, 99, 99, 99, 99]))
+    info = usb.recv(4)
+    if len(info) < 4: return None
+    bits = info[1]
+    return dict(locked=bool(getbit(bits, 0)), external=bool(getbit(bits, 1)) and not getbit(bits, 3),
+                clkbad0=bool(getbit(bits, 2)), clkbad1=bool(getbit(bits, 3)))
 
 
 def switchclock(usb, board: int, external: bool):

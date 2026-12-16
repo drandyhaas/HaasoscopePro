@@ -1,8 +1,12 @@
+rem Makes ..\..\HaasoscopePro_Windows\HaasoscopePro_Windows.zip. Run it from the software directory, with the packages
+rem of requirements.txt and PyInstaller installed for %PYTHON% (default: python).
+if not defined PYTHON set PYTHON=python
+
 rmdir /s /q build
 rmdir /s /q dist
 
-python -m PyInstaller HaasoscopeProQt.py
-python -m PyInstaller dummy_scope\dummy_server.py
+%PYTHON% -m PyInstaller HaasoscopeProQt.py || exit /b 1
+%PYTHON% -m PyInstaller dummy_scope\dummy_server.py || exit /b 1
 
 rmdir /s /q ..\..\HaasoscopePro_Windows
 mkdir ..\..\HaasoscopePro_Windows
@@ -16,6 +20,7 @@ move dist\dummy_server\dummy_server.exe ..\..\HaasoscopePro_Windows\Windows_Haas
 
 copy *.ui ..\..\HaasoscopePro_Windows\Windows_HaasoscopeProQt\
 copy icon.png ..\..\HaasoscopePro_Windows\Windows_HaasoscopeProQt\
+copy haasoscope.fir ..\..\HaasoscopePro_Windows\Windows_HaasoscopeProQt\
 copy ftdi_setup.exe ..\..\HaasoscopePro_Windows\Windows_HaasoscopeProQt\
 
 rmdir /s /q build

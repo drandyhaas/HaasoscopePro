@@ -5,7 +5,13 @@ class ScopeState:
 
     def __init__(self, num_boards, num_chan_per_board):
         # General and Hardware Configuration
-        self.softwareversion = 32.02
+        # The software version, as text (a number would turn 33.10 into 33.1). Its major version is the firmware version
+        # it works with: software 33.x works with firmware 33, which is the firmware in adc board firmware/output_files/
+        # coincidence_auto.rpd that it installs on boards (`version` in command_processor.v; test/test_firmware_version.py
+        # checks that they agree). Boards with older firmware are offered an update at startup, and boards with newer
+        # firmware a downgrade.
+        self.softwareversion = "33.0"
+        self.firmware_in_software = int(self.softwareversion.split(".")[0])
         self.num_board = num_boards
         self.num_chan_per_board = num_chan_per_board
         self.samplerate = 3.2  # GHz
@@ -97,13 +103,13 @@ class ScopeState:
         self.sample_triggered = [0] * self.num_board
         self.triggerphase = [0] * self.num_board
         self.downsamplemergingcounter = [0] * self.num_board
-        self.distcorr = [0] * self.num_board
-        self.totdistcorr = [0] * self.num_board
+        self.distcorr = [None] * self.num_board  # trigger stabilizer: each board's shift in time this event (or None)
+        self.totdistcorr = [0] * self.num_board  # and the shift on its time axis (see DataProcessor._apply_board_stabilizer)
+        self.extra_trig_correction = 0.0  # the extra trigger stabilizer's shift of the drawn traces (see PlotManager.update_plots)
         self.distcorrtol = 3.0
         self.distcorrsamp = 30
         self.noextboard = -1
         self.lvdstrigdelay = [0] * self.num_board
-        self.lastlvdstrigdelay = [0] * self.num_board
 
         # LVDS calibration state tracking
         self.lvds_calibration_active = False  # Whether calibration is currently running
@@ -113,6 +119,16 @@ class ScopeState:
         self.lvds_calibration_max_cycles = 50  # Maximum cycles to wait for stable measurement
         self.lvds_calibration_results = []  # Accumulated results for completed boards
         self.lvds_calibration_sets = {}  # Saved calibrations per trigger-source board: {trigger_board: {board: delay, ...}}
+        self.lvds_calibration_trigger_board = None  # the trigger board of the calibration running
+        # the LVDS trigger delay of each hop, from a board to its neighbour, in units of 2.5 ns: {(near, far): delay}
+        # (see lvds_sync; a board's delay is the sum over the hops from the trigger board to it)
+        self.lvds_hops = {}
+        # whether each board catches the trigger from the board before (index 0) and from the board after (index 1) on
+        # the falling edge of its clock, as the LVDS delay calibration decided (firmware 33 and later, see lvds_sync)
+        self.lvds_falling = [[False, False] for _ in range(self.num_board)]
+        # the net phase steps on all of a board's clocks (pllmain), that undo the steps of the board before's c1, which
+        # its PLL runs off (see HardwareController.do_phase)
+        self.clock_compensation = [0] * self.num_board
 
         # PLL reset and phase variables
         self.plljustreset = [-10] * self.num_board

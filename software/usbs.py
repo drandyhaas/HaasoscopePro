@@ -7,7 +7,16 @@ to determine the physical order of the connected boards.
 For testing without hardware, use connect_socket_devices() instead of connectdevices().
 """
 import sys
-import ftd2xx
+try:
+    import ftd2xx
+    FTD2XX_ERROR = None
+except (ImportError, OSError) as e:
+    # The FTDI D2XX driver (or the ftd2xx package) isn't installed: no boards can be found, but dummy boards
+    # (--socket) still work. Other modules use ftd2xx.DeviceError, so keep that name defined.
+    class ftd2xx:
+        class DeviceError(Exception):
+            pass
+    FTD2XX_ERROR = f"{type(e).__name__}: {e}"
 from typing import List, Union
 from USB_FT232H import UsbFt232hSync245mode
 from dummy_scope.USB_Socket import UsbSocketAdapter
@@ -51,6 +60,10 @@ def connectdevices(nmax: int = 100) -> List[UsbFt232hSync245mode]:
         A list of connected UsbFt232hSync245mode objects.
     """
     usbs = []
+    if FTD2XX_ERROR is not None:
+        print(f"The FTDI D2XX driver could not be loaded, so no boards can be found ({FTD2XX_ERROR}).\n"
+              "Install it as described in the README (Quick start, step 2).")
+        return []
     try:
         devices = ftd2xx.listDevices()
         if devices is None:

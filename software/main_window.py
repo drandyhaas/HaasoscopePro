@@ -13,7 +13,7 @@ from PyQt5.QtGui import QPalette, QColor
 # Import all the refactored components
 from scope_state import ScopeState
 from hardware_controller import HardwareController
-from data_processor import DataProcessor, format_freq
+from data_processor import DataProcessor, format_freq, interleaving_doubles_rate
 from plot_manager import PlotManager
 from data_recorder import DataRecorder
 from histogram_window import HistogramWindow
@@ -35,7 +35,7 @@ from SCPIsocket import DataSocket
 from board import setupboard
 from utils import get_pwd
 from dummy_scope.USB_Socket import UsbSocketAdapter
-import ftd2xx
+from usbs import ftd2xx  # (the ftd2xx package, or a stand-in if the FTDI driver isn't installed)
 
 pwd = get_pwd()
 print(f"Current dir is {pwd}")
@@ -60,7 +60,7 @@ class MainWindow(TemplateBaseClass):
         self.state = ScopeState(num_boards=len(usbs), num_chan_per_board=2)
         self.state.testing_mode = testing_mode
         self.state.using_usb3 = using_usb3
-        print(f"Haasoscope Pro Software Version: {self.state.softwareversion:.2f}")
+        print(f"Haasoscope Pro Software Version: {self.state.softwareversion}")
         self.controller = HardwareController(usbs, self.state)
         self.processor = DataProcessor(self.state)
         self.recorder = DataRecorder(self.state)
@@ -138,6 +138,7 @@ class MainWindow(TemplateBaseClass):
         self.status_timer.timeout.connect(self.update_status_bar)
         self.fan_timer = QtCore.QTimer()
         self.fan_timer.timeout.connect(self.periodic_hardware_check)
+        self.firmware_operation_in_progress = False  # (see run_firmware_operation)
 
         # 7. Run the main initialization and hardware setup sequence
         if self.state.num_board > 0:
@@ -145,7 +146,8 @@ class MainWindow(TemplateBaseClass):
                 setup_good = self.controller.setup_all_boards()
             except:
                 setup_good = False
-            if setup_good:
+            newer = self.boards_with_newer_firmware()
+            if setup_good and not newer:
                 self.controller.send_trigger_info_all()
                 self.ui.ToffBox.setValue(self.state.toff[self.state.activeboard])
                 #self.ui.resampBox.setValue(self.state.doresamp)
@@ -166,6 +168,13 @@ class MainWindow(TemplateBaseClass):
 
                 self.dostartstop()  # Start acquisition
                 self.setup_successful = True
+            elif newer:
+                # Boards with newer firmware than this software works with: offer the newer software, or to install
+                # this software's firmware on them (a downgrade), but only if every board was set up completely
+                can_install = setup_good and all(self.controller.setup_complete[b] for b in newer)
+                self.offer_firmware_downgrade(newer, can_install)
+                self.closeEvent(None)
+                sys.exit(-1)
             else:
                 # This block runs if setup_all_boards fails for any reason.
                 title = "Board Setup Failed"
@@ -188,16 +197,21 @@ class MainWindow(TemplateBaseClass):
                     self.ui.trigger_delay_box.setEnabled(False)
                     self.ui.trigger_holdoff_box.setEnabled(False)
                     print("Warning: Firmware v30+ needed for trigger delay and holdoff, disabling control.")
+                # Offer boards with older firmware the one this software comes with (once the window is shown)
+                QtCore.QTimer.singleShot(1000, self.offer_firmware_update)
 
         else:  # Handle the case where no boards were found
             print("WARNING: No Haasoscope Pro boards found. Running in offline mode.")
             self.ui.runButton.setEnabled(False)
             self.ui.statusBar.showMessage("No hardware detected. Connect a device and restart.")
             self.setup_successful = False
+            from usbs import FTD2XX_ERROR
+            driver_note = ("\n\nThe FTDI D2XX driver is not installed, so boards can't be found: install it as described "
+                           "in the README (Quick start, step 2)." if FTD2XX_ERROR else "")
             QMessageBox.warning(self, "Hardware Not Found",
                                 "No Haasoscope Pro boards were detected.\n\n"
                                 "The application is running in a disconnected state. "
-                                "Please connect a device and restart the program to continue.")
+                                "Please connect a device and restart the program to continue." + driver_note)
 
         self.last_time = time.time()
         self.fps = None
@@ -223,7 +237,8 @@ class MainWindow(TemplateBaseClass):
         self.update_checker.check_for_updates()
 
         # Load default FIR calibration file at startup (if it exists)
-        default_fir_path = os.path.join(os.path.dirname(__file__), "haasoscope.fir")
+        # (in the application's directory: in a packaged build, __file__ is inside its library folder)
+        default_fir_path = os.path.join(pwd, "haasoscope.fir")
         if os.path.exists(default_fir_path) and self.state.num_board>0:
             # Load without enabling corrections and without showing dialogs
             load_fir_filter(self, self.state, self.ui, filename=default_fir_path,
@@ -235,8 +250,9 @@ class MainWindow(TemplateBaseClass):
         self.ui.rollingButton.setChecked(bool(self.state.isrolling))
         self.ui.rollingButton.setText(" Auto " if self.state.isrolling else " Normal ")
         self.ui.runButton.setText(" Run ")
-        self.controller.update_fan() # update fan once right away
-        self.fan_timer.start(10031) # every 10 seconds or so afterwares
+        if not self.firmware_operation_in_progress:  # (it can run during the startup firmware offer's flashing)
+            self.controller.update_fan() # update fan once right away
+            self.fan_timer.start(10031) # every 10 seconds or so afterwares
         self.ui.actionPan_and_zoom.setChecked(False)
         self.plot_manager.set_pan_and_zoom(False)
         self.ui.linewidthBox.setValue(self.state.line_width)
@@ -451,7 +467,7 @@ class MainWindow(TemplateBaseClass):
         self.ui.interleavedCheck.setEnabled(can_change_oversampling and self.ui.oversampCheck.isChecked())
 
         # Update chanBox ComboBox based on two-channel mode
-        current_chan = self.ui.chanBox.currentIndex()
+        current_chan = s.selectedchannel
         self.ui.chanBox.blockSignals(True)
         if s.dotwochannel[s.activeboard]:
             # Two-channel mode: show channels 0 and 1
@@ -460,7 +476,7 @@ class MainWindow(TemplateBaseClass):
             for i in range(self.state.num_chan_per_board):
                 self.ui.chanBox.addItem(str(i))
             # Restore previous selection if valid
-            if current_chan < s.num_chan_per_board:
+            if 0 <= current_chan < s.num_chan_per_board:
                 self.ui.chanBox.setCurrentIndex(current_chan)
             else:
                 self.ui.chanBox.setCurrentIndex(0)
@@ -472,6 +488,9 @@ class MainWindow(TemplateBaseClass):
                 self.ui.chanBox.addItem(str(i))
             self.ui.chanBox.setCurrentIndex(0)
         self.ui.chanBox.blockSignals(False)
+        # (with its signals blocked, select_channel doesn't see the change: e.g. on switching from a two-channel board
+        # with ch1 selected to a single-channel board, the selected channel would stay ch1, which that board lacks)
+        s.selectedchannel = self.ui.chanBox.currentIndex()
 
         # Enable/disable Ch 1 trigger options based on two-channel mode
         model = self.ui.risingfalling_comboBox.model()
@@ -623,8 +642,8 @@ class MainWindow(TemplateBaseClass):
             QMessageBox.warning(self, "FIR Calibration",
                               "FIR calibration must be performed at maximum sample rate.\n\n"
                               "Please set Downsample to 0 (no downsampling) before measuring calibration.\n\n"
-                              "After calibration, the corrections will be applied at all sample rates, "
-                              "though accuracy may be reduced at heavily downsampled rates.")
+                              "The corrections are applied only at the maximum sample rate "
+                              "(downsample 0 or zoomed in).")
             return
 
         # Check current mode of active board
@@ -1209,14 +1228,15 @@ class MainWindow(TemplateBaseClass):
             s.pll_reset_grace_period -= 1
 
         # Events taken while a board calibrates its LVDS phase are only for that (they hold the ADC test pattern, or
-        # data with bit errors): don't draw, record, measure or calibrate with them
-        if calibrating:
+        # data with bit errors): don't draw, record, measure or calibrate with them. Nor with one whose bad clocks
+        # just started a calibration: e.g. an autocalibration taking it as its first event would remember drawing as
+        # off (the sweep had just turned it off), and leave it off when done.
+        if calibrating or any(p > -10 for p in s.plljustreset):
             return False
 
-        # Do mean rms calibration for oversampling boards if needed
-        for board_idx in range(s.num_board):
-            if s.dooversample[board_idx] and board_idx % 2 == 0:
-                do_meanrms_calibration(self)
+        # Do mean rms calibration for oversampling boards if needed (once: it goes through all the oversampling pairs)
+        if any(s.dooversample[board_idx] for board_idx in range(0, s.num_board - 1, 2)):
+            do_meanrms_calibration(self)
 
         # Check if autocalibration is collecting data
         # (a re-run is requested for the pair that was calibrated, whichever board is active now)
@@ -1238,14 +1258,22 @@ class MainWindow(TemplateBaseClass):
             if done:
                 # Done collecting, apply calibration
                 self.autocalib_collector.apply_calibration()
-                s.dodrawing = self.autocalib_collector.was_drawing
-                self.autocalib_collector = None
+                self.end_autocalibration()
                 if self.ui.actionAuto_oversample_alignment.isChecked():
-                    self.ui.interleavedCheck.setChecked(True)
+                    self.set_interleaved(cal_board, True)  # (the pair calibrated, not the active board's)
             elif done is None:
-                print("Autocalibration failed to find edges in the data.")
-                s.dodrawing = self.autocalib_collector.was_drawing
-                self.autocalib_collector = None
+                print(self.autocalib_collector.failure or "Autocalibration failed to find edges in the data.")
+                self.end_autocalibration()
+
+    def end_autocalibration(self):
+        """Ends the running autocalibration (done, failed or stopped): restores drawing, and starts the next one asked
+        for meanwhile (see calibration.autocalibration)."""
+        collector = self.autocalib_collector
+        if collector.was_drawing is not None:  # (it turned drawing off on its first event)
+            self.state.dodrawing = collector.was_drawing
+        self.autocalib_collector = None
+        for board in collector.pending:
+            if self.state.dooversample[board]: autocalibration(self, board=board)
 
     def update_plot_data(self):
         s = self.state
@@ -1445,7 +1473,7 @@ class MainWindow(TemplateBaseClass):
         s = self.state
         if s.num_board < 1 or self.fps is None: return
         sradjust = 1e9
-        if s.dointerleaved[s.activeboard]: sradjust = 2e9
+        if interleaving_doubles_rate(s, s.activeboard): sradjust = 2e9
         elif s.dotwochannel[s.activeboard]: sradjust = 0.5e9
         highres = self.ui.actionHigh_resolution.isChecked()
         effective_sr = s.samplerate * sradjust / (s.downsamplefactor if not highres else 1)
@@ -2266,7 +2294,7 @@ class MainWindow(TemplateBaseClass):
 
         # Update state and send to hardware
         state.triggertimethresh[active_board] = tot_samples
-        self.controller.send_trigger_info(active_board)
+        self.controller.trigger_settings_changed(active_board)  # (and the boards it triggers, which take its value)
 
     def on_vline_holdoff_dragged(self, value):
         """Handle dragging of the holdoff line."""
@@ -2486,7 +2514,7 @@ class MainWindow(TemplateBaseClass):
 
     def about_dialog(self):
         QMessageBox.about(self, "Haasoscope Pro Qt",
-                          f"A PyQt5 application for the Haasoscope Pro\n\nVersion {self.state.softwareversion:.2f}")
+                          f"A PyQt5 application for the Haasoscope Pro\n\nVersion {self.state.softwareversion}")
 
     def take_screenshot(self):
         if not hasattr(self, 'screenshot_dir') or self.screenshot_dir is None:
@@ -2558,39 +2586,162 @@ class MainWindow(TemplateBaseClass):
         from PyQt5.QtCore import Qt
 
         board = self.state.activeboard
-        reply = QMessageBox.question(self, 'Confirmation', f'Update firmware on board {board} with firmware {self.state.firmwareversion[board]}.{self.state.firmwareversion_minor[board]}\nto the one in this software?',
+        reply = QMessageBox.question(self, 'Confirmation', f'Update firmware on board {board} with firmware {self.firmware_name(board)}\nto the one in this software (firmware {self.state.firmware_in_software})?',
                                      QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if reply == QMessageBox.No: return
+        self.update_firmware_on_boards([board])
+
+    def update_firmware_on_boards(self, boards):
+        """Writes the firmware this software comes with to the boards' flash, one board after the other (stopping at the
+        first that fails), with a progress dialog, then says how it went. After a successful update the board loads the
+        new firmware (see HardwareController.update_firmware), and acquisition stays off until the program is
+        restarted."""
         if not self.state.paused: self.dostartstop()  # Pause
 
         # Prepare boards: disable rolling and set all to external trigger to prevent lvdsout_trig generation
         self._prepare_boards_for_firmware_operation()
 
-        # Create progress dialog
-        progress = QProgressDialog("Starting firmware update...", None, 0, 100, self)
-        progress.setWindowTitle("Firmware Update")
-        progress.setWindowModality(Qt.WindowModal)
-        progress.setMinimumDuration(0)
-        progress.setCancelButton(None)  # No cancel button
-        progress.show()
+        results = []
+        self.run_firmware_operation(lambda: self._update_firmware_loop(boards, results))
+        updated = sum(1 for ok, _ in results if ok)
+        results = [message for _, message in results]
+        if updated: self.ui.runButton.setEnabled(False)
+        QMessageBox.information(self, "Firmware Update", "\n".join(results))
 
-        def progress_callback(label, value, maximum):
-            progress.setLabelText(label)
-            progress.setValue(value)
-            QtWidgets.QApplication.processEvents()  # Allow UI to update
+    def run_firmware_operation(self, operation):
+        """Runs operation(), which writes or reads boards' flash memory, with everything else that talks to the boards
+        held off: the periodic fan and LVDS check, and the startup fan reading. (The progress dialog's processEvents
+        would otherwise run them in between the flash commands, which garbles both, and can wait for ever on a board
+        that isn't set up.)"""
+        fan_timer_was_active = self.fan_timer.isActive()
+        self.fan_timer.stop()
+        self.firmware_operation_in_progress = True
+        try:
+            return operation()
+        finally:
+            self.firmware_operation_in_progress = False
+            if fan_timer_was_active: self.fan_timer.start(10031)
 
-        success, message = self.controller.update_firmware(board, progress_callback=progress_callback)
+    def _update_firmware_loop(self, boards, results):
+        """Updates the boards one after the other, appending (success, message) to results; stops at a failure."""
+        from PyQt5.QtWidgets import QProgressDialog
+        from PyQt5.QtCore import Qt
+        for n, board in enumerate(boards):
+            # Create progress dialog
+            title = "Firmware Update" + (f" (board {board}, {n + 1} of {len(boards)})" if len(boards) > 1 else "")
+            progress = QProgressDialog("Starting firmware update...", None, 0, 100, self)
+            progress.setWindowTitle(title)
+            progress.setWindowModality(Qt.WindowModal)
+            progress.setMinimumDuration(0)
+            progress.setCancelButton(None)  # No cancel button
+            progress.show()
 
-        progress.close()
-        QMessageBox.information(self, "Firmware Update", message)
-        if success: self.ui.runButton.setEnabled(False)
+            def progress_callback(label, value, maximum):
+                progress.setLabelText(label)
+                progress.setValue(value)
+                QtWidgets.QApplication.processEvents()  # Allow UI to update
+
+            success, message = self.controller.update_firmware(board, progress_callback=progress_callback)
+            progress.close()
+            results.append((success, f"Board {board}: {message}" if len(boards) > 1 else message))
+            if not success:
+                break
+
+    # A file listing the firmware versions whose update the user chose to skip
+    FIRMWARE_SKIP_FILE = os.path.join(os.path.expanduser("~"), ".haasoscope_pro_firmware_skip")
+
+    def firmware_name(self, board):
+        """A board's firmware version as text: e.g. "33", or "32.3" for the firmware that still had minor versions."""
+        version, minor = self.state.firmwareversion[board], self.state.firmwareversion_minor[board]
+        return f"{version}.{minor}" if minor > 0 else f"{version}"
+
+    def offer_firmware_update(self):
+        """At startup: if any board has older firmware than the one this software works with and comes with
+        (state.firmware_in_software), offers to update it now, later (asked again at the next start), or never for this
+        version. Only the (major) version counts: software 33.x works with firmware 33. Dummy boards (version 1000000
+        and up) are left out. (For boards with newer firmware, see offer_firmware_downgrade.)"""
+        s = self.state
+        bundled = s.firmware_in_software
+        older = [b for b in range(s.num_board) if 0 <= s.firmwareversion[b] < bundled]
+        if not older:
+            return
+        try:
+            with open(self.FIRMWARE_SKIP_FILE) as f:
+                skipped = str(bundled) in [line.strip() for line in f]
+        except OSError:
+            skipped = False
+        if skipped:
+            print(f"Firmware {bundled} could be installed on board(s) {older}, but you chose to skip it "
+                  f"(delete {self.FIRMWARE_SKIP_FILE} to be asked again).")
+            return
+
+        boards = "\n".join(f"Board {b}: firmware {self.firmware_name(b)}" for b in older)
+        msg = QMessageBox(self)
+        msg.setIcon(QMessageBox.Information)
+        msg.setWindowTitle("Firmware Update Available")
+        msg.setText(f"This software comes with firmware {bundled}, which is newer than the firmware on "
+                    f"{'this board' if len(older) == 1 else 'these boards'}:\n\n{boards}")
+        msg.setInformativeText("Update now? This takes a few minutes per board. Don't unplug the boards meanwhile. "
+                               "Afterwards, restart this program (and power-cycle boards whose firmware was older "
+                               "than 29).\n\nYou can also do it later with the Update firmware menu item.")
+        update_button = msg.addButton("Update", QMessageBox.AcceptRole)
+        msg.addButton("Later", QMessageBox.RejectRole)
+        skip_button = msg.addButton("Skip this version", QMessageBox.DestructiveRole)
+        msg.exec_()
+        if msg.clickedButton() == update_button:
+            self.update_firmware_on_boards(older)
+        elif msg.clickedButton() == skip_button:
+            try:
+                with open(self.FIRMWARE_SKIP_FILE, "a") as f:
+                    f.write(f"{bundled}\n")
+            except OSError as e:
+                print(f"Could not save the skipped firmware version: {e}")
+
+    def boards_with_newer_firmware(self):
+        """The boards whose firmware is newer than the one this software works with (state.firmware_in_software).
+        Dummy boards (version 1000000 and up) are left out."""
+        s = self.state
+        return [b for b in range(s.num_board) if s.firmware_in_software < s.firmwareversion[b] < 1000000]
+
+    def offer_firmware_downgrade(self, newer, can_install):
+        """At startup, when the boards newer have newer firmware than this software works with: offers to get the newer
+        software, or, if can_install, to install this software's firmware on them (a downgrade). That is only offered
+        when every board was set up completely: writing the flash of a board whose setup had stopped early hung
+        partway, and the board could no longer start (until its firmware was written over JTAG)."""
+        s = self.state
+        bundled = s.firmware_in_software
+        boards = "\n".join(f"Board {b}: firmware {self.firmware_name(b)}" for b in newer)
+        msg = QMessageBox(self)
+        msg.setIcon(QMessageBox.Warning)
+        msg.setWindowTitle("Newer Firmware")
+        msg.setText(f"This software (version {s.softwareversion}) works with firmware {bundled}, but "
+                    f"{'this board has' if len(newer) == 1 else 'these boards have'} newer firmware:\n\n{boards}")
+        it = 'it' if len(newer) == 1 else 'them'
+        if can_install:
+            msg.setInformativeText(f"Usually it is better to get the newer software, which works with it. Or install "
+                                   f"firmware {bundled} on {it} (a downgrade, which takes a few minutes per board; "
+                                   f"don't unplug the boards meanwhile), and then restart this program.")
+        else:
+            msg.setInformativeText(f"Get the newer software, which works with it. (Installing firmware {bundled} on "
+                                   f"{it} is only offered when all boards could be set up completely, which didn't "
+                                   f"work this time: if you need it, check the USB power and connections, and restart "
+                                   f"this program.)")
+        download_button = msg.addButton("Get the newer software", QMessageBox.AcceptRole)
+        downgrade_button = msg.addButton(f"Install firmware {bundled}", QMessageBox.DestructiveRole) if can_install else None
+        msg.addButton("Quit", QMessageBox.RejectRole)
+        msg.exec_()
+        if downgrade_button is not None and msg.clickedButton() == downgrade_button:
+            self.update_firmware_on_boards(newer)
+        elif msg.clickedButton() == download_button:
+            import webbrowser
+            webbrowser.open("https://github.com/drandyhaas/HaasoscopePro/releases")
 
     def verify_firmware(self):
         from PyQt5.QtWidgets import QProgressDialog
         from PyQt5.QtCore import Qt
 
         board = self.state.activeboard
-        reply = QMessageBox.question(self, 'Confirmation', f'Verify firmware on board {board} with firmware {self.state.firmwareversion[board]}.{self.state.firmwareversion_minor[board]}\nmatches the one in this software?',
+        reply = QMessageBox.question(self, 'Confirmation', f'Verify firmware on board {board} with firmware {self.firmware_name(board)}\nmatches the one in this software (firmware {self.state.firmware_in_software})?',
                                      QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if reply == QMessageBox.No: return
         if not self.state.paused: self.dostartstop()  # Pause
@@ -2611,7 +2762,8 @@ class MainWindow(TemplateBaseClass):
             progress.setValue(value)
             QtWidgets.QApplication.processEvents()  # Allow UI to update
 
-        success, message = self.controller.update_firmware(board, verify_only=True, progress_callback=progress_callback)
+        success, message = self.run_firmware_operation(
+            lambda: self.controller.update_firmware(board, verify_only=True, progress_callback=progress_callback))
 
         progress.close()
         QMessageBox.information(self, "Firmware Verify", message)
@@ -2975,8 +3127,8 @@ class MainWindow(TemplateBaseClass):
 
         # Calculate and display current data if we have data
         if hasattr(self, 'xydata') and len(self.math_window.math_channels) > 0:
-            # Use stabilized data (after trigger stabilizers are applied)
-            math_results = self.math_window.calculate_math_channels(self.plot_manager.stabilized_data)
+            # Use stabilized data (after trigger stabilizers are applied), before resampling as for live events
+            math_results = self.math_window.calculate_math_channels(self.plot_manager.stabilized_data_noresamp)
             self.plot_manager.update_math_channel_data(math_results)
 
     def open_dummy_server_config(self):
@@ -3030,10 +3182,10 @@ class MainWindow(TemplateBaseClass):
             # Update the plot with the historical data
             self.plot_manager.update_plots(self.xydata, self.xydatainterleaved)
 
-            # Update math channels if any
+            # Update math channels if any (on the data before resampling, as for live events)
             math_results = {}
             if self.math_window and len(self.math_window.math_channels) > 0:
-                math_results = self.math_window.calculate_math_channels(self.plot_manager.stabilized_data)
+                math_results = self.math_window.calculate_math_channels(self.plot_manager.stabilized_data_noresamp)
                 self.plot_manager.update_math_channel_data(math_results)
 
             # Update XY window if visible (after math channels calculated)
@@ -3427,6 +3579,14 @@ class MainWindow(TemplateBaseClass):
         if self.zoom_window is not None and self.zoom_window.isVisible():
             self.zoom_window.clear_channel_lines()
 
+    def _volts_per_div(self, chan):
+        """The V/div of a channel, from its gain, probe and impedance settings and whether its board oversamples."""
+        s = self.state
+        v_per_div = (s.basevoltage / 1000.) * s.tenx[chan] / pow(10, s.gain[chan] / 20.)
+        if s.dooversample[chan // s.num_chan_per_board]: v_per_div *= 2.0
+        if not s.mohm[chan]: v_per_div /= 2.0
+        return v_per_div
+
     def gain_changed(self):
         """Handles changes to the gain slider."""
         s = self.state
@@ -3438,10 +3598,7 @@ class MainWindow(TemplateBaseClass):
             s.gain[s.activexychannel + s.num_chan_per_board] = s.gain[s.activexychannel]
 
         # Calculate the base Volts per Division
-        db = s.gain[s.activexychannel]
-        v_per_div = (s.basevoltage / 1000.) * s.tenx[s.activexychannel] / pow(10, db / 20.)
-        if s.dooversample[s.activeboard]: v_per_div *= 2.0
-        if not s.mohm[s.activexychannel]: v_per_div /= 2.0
+        v_per_div = self._volts_per_div(s.activexychannel)
 
         oldvperd = s.VperD[s.activexychannel]
         s.VperD[s.activexychannel] = v_per_div
@@ -3574,6 +3731,9 @@ class MainWindow(TemplateBaseClass):
         s.dooversample[board] = bool(checked)
         s.dooversample[board + 1] = bool(checked)
         s.skip_next_event = True  # Skip next event after oversampling change
+        # The input swap below turns the ADCs' LVDS outputs off and on: don't take bad clocks just after it for a
+        # drifted LVDS phase (as for a two-channel mode switch)
+        s.pll_reset_grace_period = 5
 
         # Clear persistence data for both boards in the oversampling pair (ch0 only)
         # but don't change persistence settings
@@ -3584,13 +3744,37 @@ class MainWindow(TemplateBaseClass):
             # Clear any existing persistence data (but don't change settings)
             self.plot_manager.clear_persist(ch_idx)
 
+        if bool(checked):
+            # The second board samples the same input: give it the first board's coupling and attenuation, as
+            # acdc_changed and att_changed do while oversampling (gain and offset are copied below, by gain_changed
+            # and offset_changed; the impedance is never copied)
+            s.acdc[ch0_board2] = s.acdc[ch0_board1]
+            s.att[ch0_board2] = s.att[ch0_board1]
+        else:
+            # The second board is on its own again: its V/div no longer has the oversampling factor. (Keep its
+            # offset in volts, as gain_changed does for the first board.)
+            old_vperd = s.VperD[ch0_board2]
+            s.VperD[ch0_board2] = self._volts_per_div(ch0_board2)
+            if s.VperD[ch0_board2] != 0:
+                s.offset[ch0_board2] = int(s.offset[ch0_board2] * old_vperd / s.VperD[ch0_board2])
+
         self.controller.set_oversampling(board, bool(checked))
+        # The swap changed which front-end channel each channel uses, and setupboard (for a board that was in
+        # two-channel mode) resets them: send all their settings again (gain and offset alone are not enough: the
+        # coupling, impedance and attenuation would stay as the other channel's, e.g. 50 Ohm while 1 MOhm is shown)
+        self._sync_board_settings_to_hardware(board)
+        self._sync_board_settings_to_hardware(board + 1)
         if bool(checked):
             self.ui.interleavedCheck.setEnabled(True)
             self.ui.twochanCheck.setEnabled(False)
             if self.ui.actionAuto_oversample_alignment.isChecked():
                 autocalibration(self)
         else:
+            # Stop an autocalibration of this pair: it would go on with boards that no longer oversample
+            if getattr(self, 'autocalib_collector', None) is not None and self.autocalib_collector.board == board:
+                print("Autocalibration stopped: oversampling was turned off")
+                self.end_autocalibration()
+            s.triggerautocalibration[board] = False
             self.ui.interleavedCheck.setEnabled(False)
             self.ui.interleavedCheck.setChecked(False)
             self.ui.twochanCheck.setEnabled(True)
@@ -3621,8 +3805,15 @@ class MainWindow(TemplateBaseClass):
         self.update_fir_checkbox_state()
 
     def interleave_changed(self, checked):
+        self.set_interleaved(self.state.activeboard, checked)
+
+    def set_interleaved(self, board, checked):
+        """Turns interleaving on or off for the oversampling pair of the (even) board."""
         s = self.state
-        board = s.activeboard
+        if (s.activeboard // 2) * 2 == board:  # show it (when not called by the checkbox itself)
+            self.ui.interleavedCheck.blockSignals(True)
+            self.ui.interleavedCheck.setChecked(bool(checked))
+            self.ui.interleavedCheck.blockSignals(False)
         s.dointerleaved[board] = bool(checked)
         s.dointerleaved[board + 1] = bool(checked)
 
@@ -3634,16 +3825,12 @@ class MainWindow(TemplateBaseClass):
             s.channel_enabled[c_secondary_ch0] = False
             s.channel_enabled[c_secondary_ch1] = False
         else:
-            # When disabling interleaving, re-enable the secondary board's channels
-            # BUT: if we're still in oversampling mode (without interleaving),
-            # we should only enable ch0 (single-channel mode)
+            # When disabling interleaving, re-enable the secondary board's channels: ch0, and ch1 only if that board
+            # is in two-channel mode. (It is not while oversampling, nor just after: turning oversampling off also
+            # turns interleaving off, after dooversample is already False, and leaves the board in single-channel
+            # mode, where a ch1 would only show stale data.)
             s.channel_enabled[c_secondary_ch0] = True
-            if s.dooversample[board]:
-                # Still in oversampling mode: keep ch1 disabled (single-channel)
-                s.channel_enabled[c_secondary_ch1] = False
-            else:
-                # Not in oversampling mode: enable ch1
-                s.channel_enabled[c_secondary_ch1] = True
+            s.channel_enabled[c_secondary_ch1] = bool(s.dotwochannel[board + 1])
         self.update_channel_visibility(c_secondary_ch0)
         self.update_channel_visibility(c_secondary_ch1)
 
@@ -3663,12 +3850,15 @@ class MainWindow(TemplateBaseClass):
         self.controller.pllreset(self.state.activeboard)
 
     def periodic_hardware_check(self):
-        """Every ~10 s: set the fans from the temperatures, and re-center the LVDS capture phase of boards whose
-        temperature has drifted since they were calibrated (the eye moves with temperature)."""
+        """Every ~10 s: set the fans from the temperatures, re-center the LVDS capture phase of boards whose
+        temperature has drifted since they were calibrated (the eye moves with temperature), and check that each board
+        still runs off the clock of the board before (and reset the PLLs from one that doesn't)."""
+        if self.firmware_operation_in_progress: return
         self.controller.update_fan()
         autocalibrating = getattr(self, 'autocalib_collector', None) is not None or any(self.state.triggerautocalibration)
         if not autocalibrating:
             self.controller.recenter_if_temperature_changed()
+            if self.state.num_board > 1: self.controller.check_clock_chain()
 
     def tad_changed(self, value):
         self.state.tad[self.state.activeboard] = value
@@ -3793,6 +3983,8 @@ class MainWindow(TemplateBaseClass):
             self.controller.set_exttrig(active_board, True)
         elif old_doexttrig and not is_other_boards:
             self.controller.set_exttrig(active_board, False)
+        # (the externally triggered boards take the time over threshold of the board that triggers them)
+        self.controller.send_ext_trigger_info()
 
         # Update channel frame
         self.set_channel_frame()
@@ -3801,7 +3993,7 @@ class MainWindow(TemplateBaseClass):
         """Handle changes to time over threshold spinbox."""
         board = self.state.activeboard
         self.state.triggertimethresh[board] = value
-        self.controller.send_trigger_info(board)
+        self.controller.trigger_settings_changed(board)  # (and the boards it triggers, which take its value)
         self.update_trigger_spinbox_tooltip(self.ui.totBox, "Time over threshold required to trigger")
         # Update the visual TOT line
         self.plot_manager.draw_trigger_lines()

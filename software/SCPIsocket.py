@@ -78,7 +78,11 @@ class DataSocket:
         memdepth = self.hspro.xydata[hspro_chan_index][1].size
         scale = s.max_y / pow(2, 15)
         offset = 0.0
-        trigphase = -s.totdistcorr[board] * 1e6 * s.nsunits  # convert to fs
+        # Where the trigger stabilizers put the samples, as drawn: the board stabilizer's shift in time (twice the shift
+        # on a two-channel board's axis, which is drawn doubled), and the extra stabilizer's, which shifts every board
+        # (see PlotManager.update_plots)
+        shift = s.totdistcorr[board] * (2 if s.dotwochannel[board] else 1) + s.extra_trig_correction
+        trigphase = -shift * 1e6 * s.nsunits  # convert to fs
 
         res = bytearray([chan_index])
         res += memdepth.to_bytes(8, "little")
@@ -186,14 +190,14 @@ class DataSocket:
                     s.settimeout(1.0)  # Timeout to check runthethread flag
                     #print(f"SCPI socket listening on {self.HOST}:{self.PORT}")
 
-                    conn = None
-                    while self.runthethread and conn is None:
+                    # One client at a time; the next waits in the listen queue. The listening socket stays open from
+                    # one client to the next: closing it would reset a client that connected meanwhile (e.g. right
+                    # after the previous one disconnected).
+                    while self.runthethread:
                         try:
                             conn, addr = s.accept()
                         except socket.timeout:
                             continue
-
-                    if conn:
                         self.serve_client(conn, addr)
             except OSError as e:
                 print(f"SCPI socket error: {e}. Retrying in 5 seconds.")

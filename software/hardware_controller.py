@@ -5,9 +5,11 @@ from concurrent.futures import ThreadPoolExecutor
 from usbs import *
 from board import *
 from pyqtgraph.Qt import QtCore
-from utils import find_longest_zero_stretch, oldbytes
+from utils import find_longest_zero_stretch, oldbytes, get_pwd
 from usbs import version
 from spi import spicommand, set_spi_mode
+from data_processor import lvds_coarse_words
+import lvds_sync
 
 class HardwareControllerSignals(QtCore.QObject):
     critical_error_occurred = QtCore.pyqtSignal(str, str) # title, message
@@ -23,6 +25,8 @@ class HardwareController:
         self.num_board = len(usbs)
         self.signals = HardwareControllerSignals()
         self.use_external_clock = [False] * self.num_board
+        # Boards set up completely (see setup_connection): only those may have their firmware replaced at startup
+        self.setup_complete = [False] * self.num_board
         # Thread pool for parallel board operations - use enough threads for all boards
         self.executor = ThreadPoolExecutor(max_workers=max(4, self.num_board * 2))
         self.got_exception = False
@@ -33,9 +37,16 @@ class HardwareController:
         self.phasenbad_data = [[0] * 12 for _ in range(self.num_board)]  # data words with bit errors, per sweep step
         self.sweep_after_reset = [True] * self.num_board  # the current sweep follows a PLL reset
         self.sweep_skip_event = [False] * self.num_board  # don't use the next event for the sweep
+        self.drawing_before_sweep = True  # whether drawing was on before the sweeps (restored when all are done)
         self.board_temps = [None] * self.num_board  # latest temperature read by update_fan
         self.cal_temps = [None] * self.num_board  # temperature at the last calibration
         self.recenter_temp_step = 3.0  # re-center the LVDS phase when the temperature has changed this much (C)
+        self.lvds_measured_boards = []  # boards whose trigger delay the current LVDS delay calibration has measured
+        self.lvds_readings = []  # the current board's accepted phase detector readings in the LVDS delay calibration
+        self.lvds_counts = None  # and the phase detectors' measurement counts at the last reading
+        self.lvds_flipped = False  # whether the calibration changed the current board's capture edge already
+        self.lvds_implausible = False  # whether it said the current board's reading was implausible already
+        self.clock_lost = [False] * self.num_board  # a board without the clock from the board before (see check_clock_chain)
 
     def setup_all_boards(self):
         success = True
@@ -43,8 +54,9 @@ class HardwareController:
             if not self.setup_connection(i, usb):
                 print(f"FATAL: Failed to set up board {i}!")
                 success = False
-            if i==0 and clockused(usb,i,False): # make sure board 0 is on its internal clock
-                self.force_switch_clocks(i)
+            if i == 0 and clockused(usb, i, True):  # board 0 runs on its own oscillator: switch it back if it isn't
+                self.use_external_clock[0] = True  # (the truth, so that force_switch_clocks switches to internal)
+                self.force_switch_clocks(0)
         if success:
             if not self.use_ext_trigs():
                 success = False
@@ -53,11 +65,16 @@ class HardwareController:
 
     def setup_connection(self, board_idx, usb):
         print(f"Setting up board {board_idx}")
+        self.setup_complete[board_idx] = False
         ver = version(usb, False)
         self.state.firmwareversion[board_idx] = ver
-        if self.state.softwareversion < ver < 1000000: # don't worry about dummy firmware versions, but do fail if the real board firmware is newer than this software
-            print("Error - this board has newer firmware than this software!")
-            return False
+        if self.state.firmware_in_software < ver < 1000000: # (dummy boards have versions from 1000000 up)
+            # Set it up all the same: MainWindow then offers to install this software's firmware on it (or to get the
+            # newer software), and writing a board's flash is only safe once the board is set up completely. (On a
+            # board whose setup had stopped early, before its clocks were set up, the write hung partway, and the
+            # board could no longer start.)
+            print(f"Warning - this board has newer firmware ({ver}) than this software works with "
+                  f"({self.state.firmware_in_software})!")
         if ver < max(self.state.firmwareversion):
             print("Warning - this board has older firmware than another being used:",max(self.state.firmwareversion))
         if ver > min(self.state.firmwareversion) > -1:
@@ -65,16 +82,18 @@ class HardwareController:
         if 32 <= ver < 1000000:
             ver_minor = version_minor(usb, False)
             self.state.firmwareversion_minor[board_idx] = ver_minor
-        if not self.adfreset(board_idx):
+        adf_ok = self.adfreset(board_idx)
+        if not adf_ok:
             if not self.state.using_usb3: return False
-        if not setupboard(usb, self.state.dopattern, self.state.dotwochannel[board_idx], self.state.dooverrange, self.state.basevoltage == 200):
+        board_ok = setupboard(usb, self.state.dopattern, self.state.dotwochannel[board_idx], self.state.dooverrange, self.state.basevoltage == 200)
+        if not board_ok:
             if not self.state.using_usb3: return False
         for c in range(self.state.num_chan_per_board):
             setchanacdc(usb, c, False, self.state.dooversample[board_idx])
             setchanimpedance(usb, c, False, self.state.dooversample[board_idx])
             setchanatt(usb, c, False, self.state.dooversample[board_idx])
         setsplit(usb, False)
-        self.pllreset(board_idx)
+        self.pllreset(board_idx, chain=False)  # (the boards after it are set up after it, see use_ext_trigs)
         auxoutselector(usb, 0)
 
         # --- RESTORED POWER SUPPLY HEALTH CHECK ---
@@ -109,6 +128,7 @@ class HardwareController:
             return False  # Indicate that this board's setup failed
         # --- END OF HEALTH CHECK ---
 
+        self.setup_complete[board_idx] = adf_ok and board_ok  # (with --usb3 their failures don't fail the setup)
         return True
 
     def adfreset(self, board_idx):
@@ -123,34 +143,91 @@ class HardwareController:
             print(f"Adf pll locked for board {board_idx}")
             return True
 
-    def ensure_boards_locked(self):
+    def check_clock_chain(self):
         """
-        Ensure all boards except 0 are locked to external clock.
-        Called after PLL reset to verify clock synchronization.
-        Checks boards sequentially from 1 to N.
+        Checks that each board after the first runs off the clock of the board before (see pllreset). One that lost it
+        (its PLL switched to its own oscillator when that clock stopped: when the board before had its PLL reset, or a
+        sync cable was unplugged) has its PLL reset, and those of the boards after it, once the clock is there again.
+        Called every few seconds, and when the boards' LVDS phase calibrations are done. Returns False if a board was
+        found off the chain.
         """
-        state = self.state
+        s = self.state
+        if any(x > -10 for x in s.plljustreset): return True  # (a reset is under way)
         for board in range(1, self.num_board):
             usb = self.usbs[board]
-            if isinstance(usb, UsbSocketAdapter): continue # Skip dummy boards
+            if isinstance(usb, UsbSocketAdapter): continue  # Skip dummy boards
+            st = pll_status(usb)
+            if st is None:
+                print(f"Board {board}: no reply to the PLL status request")
+                self.resync(board)
+                return False
+            if st["external"]:
+                self.use_external_clock[board] = True
+                continue
+            self.use_external_clock[board] = False  # (the truth)
+            if st["clkbad1"]:  # no clock from the board before: wait for it
+                if not self.clock_lost[board]:
+                    print(f"Board {board} gets no clock from board {board - 1}: check the sync cable between them")
+                    self.clock_lost[board] = True
+                return False
+            print(f"Board {board} is not running off the clock from board {board - 1}: resetting its PLL, and those "
+                  f"of the boards after it")
+            self.clock_lost[board] = False
+            self.pllreset(board)
+            return False
+        return True
 
-            # Check if already locked to external clock
-            if not clockused(usb, board, quiet=True):
-                # Not locked - force switch to external
-                print(f"Board {board} not locked to external clock after PLL reset....")
-                self.use_external_clock[board] = False # update to the truth first
+    def pllreset(self, board_idx, chain=True):
+        """
+        Resets the board's PLLs, then starts the LVDS phase calibration (see start_phase_sweep).
+
+        The boards are chained: each board after the first runs its PLL off the clock (c1) of the board before. So
+        while a board's PLL resets, the boards after it lose their clock, and their PLLs switch to their own
+        oscillators (and may reset themselves, losing their phase settings). With chain, those are reset too, each
+        switched back to the clock of the board before once that board has its clock again, and all of them
+        recalibrated. (Not at start-up, where the boards are set up in order and use_ext_trigs switches them over.)
+        """
+        s = self.state
+        boards = list(range(board_idx, self.num_board)) if chain else [board_idx]
+        if chain and len(boards) > 1: print(f"Resetting the PLLs of boards {boards}")
+        for board in boards:
+            usb = self.usbs[board]
+            usb.send(bytes([5, 99, 99, 99, 100, 100, 100, 100]))
+            usb.recv(4)
+            print(f"Pll reset sent to board {board}")
+            s.phasecs[board] = [[0] * 5 for _ in range(4)]
+            s.clock_compensation[board] = 0
+            if chain and board > 0 and not isinstance(usb, UsbSocketAdapter):
+                time.sleep(0.01)  # (it locks within a ms)
+                self.use_external_clock[board] = False  # (a reset starts it on its own oscillator)
                 if not self.force_switch_clocks(board):
-                    print(f"  WARNING: Failed to lock board {board} to external clock!")
-                #else: print(f"  Board {board} successfully locked to external clock")
+                    print(f"Board {board} could not switch to the clock from board {board - 1}: check the sync cable")
+                    self.clock_lost[board] = True
+                elif board == board_idx:
+                    # The board before keeps its LVDS phase steps: undo them here too (see do_phase)
+                    self.sync_clock_compensation(board)
+            self.start_phase_sweep(board, after_reset=True)
+        if chain and self.num_board > 1:
+            # The boards' clocks moved relative to each other: the LVDS trigger delays need calibrating again, and the
+            # oversampling pairs' alignment (which steps their clocks) too
+            s.lvds_calibration_sets = {}
+            s.lvds_hops = {}
+            if s.lvds_calibration_active: self._abort_lvds_calibration()
+            if any(s.dooversample): print("The boards' clocks were reset: redo the oversampling calibration")
 
-    def pllreset(self, board_idx):
-        """Resets the board's PLLs, then starts the LVDS phase calibration (see start_phase_sweep)."""
-        usb = self.usbs[board_idx]
-        usb.send(bytes([5, 99, 99, 99, 100, 100, 100, 100]))
-        usb.recv(4)
-        print(f"Pll reset sent to board {board_idx}")
-        self.state.phasecs[board_idx] = [[0] * 5 for _ in range(4)]
-        self.start_phase_sweep(board_idx, after_reset=True)
+    def sync_clock_compensation(self, board):
+        """Steps all clocks of a board running off the clock of the board before so that they undo that board's LVDS
+        phase steps (see do_phase)."""
+        s = self.state
+        want = -s.phasecs[board - 1][0][1]
+        while s.clock_compensation[board] != want:
+            self.step_all_clocks(board, s.clock_compensation[board] < want)
+
+    def step_all_clocks(self, board, up):
+        """Steps the phase of all of a board's pllmain clocks (its ADC's too) by a step (104 ps)."""
+        if isinstance(self.usbs[board], UsbSocketAdapter): return
+        self.usbs[board].send(bytes([6, 0, 0, int(up), 100, 100, 100, 100]))  # (counter select 0: all output counters)
+        self.state.clock_compensation[board] += 1 if up else -1
 
     def start_phase_sweep(self, board_idx, after_reset=False):
         """
@@ -166,7 +243,11 @@ class HardwareController:
         """
         usb = self.usbs[board_idx]
         s = self.state
-        if all(x == -10 for x in s.plljustreset): s.depth_before_pllreset = s.expect_samples  # make sure we're the first board doing pllreset
+        if all(x == -10 for x in s.plljustreset):  # make sure we're the first board doing pllreset
+            s.depth_before_pllreset = s.expect_samples
+            # (and restore drawing as it was, not just turn it on: it can be off for the Drawing menu item, or an
+            # autocalibration)
+            self.drawing_before_sweep = s.dodrawing
         s.plljustresetdir[board_idx] = 1
         s.phasenbad[board_idx] = [0] * 12
         self.phasenbad_data[board_idx] = [0] * 12
@@ -306,17 +387,16 @@ class HardwareController:
             self.cal_temps[board] = self.board_temps[board]  # re-center when the temperature has moved away from this
             #print(f"PLL calibration for board {board} is complete.")
 
-            # After PLL reset completes, ensure all ext-trig boards are locked to external clock
-            # Only do this check once, when all boards have completed PLL calibration
+            # When all boards are done, check that they are all running off the clock from the board before
             if all(x == -10 for x in s.plljustreset):
-                self.ensure_boards_locked()
+                self.check_clock_chain()
 
             # Check if ALL boards have finished their calibration sequences.
             all_calibrations_finished = all(status == -10 for status in s.plljustreset)
 
             # Only re-enable drawing if no other board is still calibrating.
             if all_calibrations_finished:
-                s.dodrawing = True
+                s.dodrawing = self.drawing_before_sweep
 
                 # Show trigger lines and arrows now that calibration is complete
                 main_window.plot_manager.show_trigger_lines()
@@ -365,23 +445,44 @@ class HardwareController:
         for i in range(self.num_board):
             self.tell_downsample(self.usbs[i], ds, i, highres)
 
+    def trigger_source(self):
+        """The board that triggers the others (the first that isn't externally triggered over LVDS), or None."""
+        return next((b for b in range(self.num_board) if not self.state.doexttrig[b]), None)
+
     def send_trigger_info(self, board_idx):
         state = self.state
         triggerpos = state.triggerpos + state.triggershift
+        tot = state.triggertimethresh[board_idx]
         if state.doexttrig[board_idx]:
-            factor = 1 # 2 if state.dotwochannel[board_idx] else 1 # correct?
-            triggerpos += int(8 * state.lvdstrigdelay[board_idx] / 40 / state.downsamplefactor / factor)
+            # (whole words of 40 samples at the full rate in either channel mode; the software makes up the rest)
+            triggerpos += lvds_coarse_words(state, board_idx)
+            # An externally triggered board takes its trigger to have happened the time over threshold before it got
+            # it, as the board that triggered does: so it needs that board's time over threshold
+            source = self.trigger_source()
+            if source is not None: tot = state.triggertimethresh[source]
 
         delta2 = state.triggerdelta2[board_idx]
         if state.triggerdelta[board_idx] + delta2 >=128: delta2=128 # disable runt trigger if the runt threshold would be too high
         self.usbs[board_idx].send(bytes([8, min(255,state.triggerlevel+1), state.triggerdelta[board_idx],
                                          int(triggerpos / 256), triggerpos % 256,
-                                         state.triggertimethresh[board_idx], state.triggerchan[board_idx],
+                                         tot, state.triggerchan[board_idx],
                                          delta2]))
         self.usbs[board_idx].recv(4)
         prelengthtotake = state.triggerpos + 5
         self.usbs[board_idx].send(bytes([2, 7] + inttobytes(prelengthtotake) + [0, 0]))
         self.usbs[board_idx].recv(4)
+
+    def send_ext_trigger_info(self):
+        """Sends the trigger info to the externally triggered boards (after the trigger source or its settings
+        changed)."""
+        for board in range(self.num_board):
+            if self.state.doexttrig[board]: self.send_trigger_info(board)
+
+    def trigger_settings_changed(self, board_idx):
+        """Sends a board's trigger info after its settings changed, and the others' too if it's the trigger source
+        (they take its time over threshold)."""
+        self.send_trigger_info(board_idx)
+        if board_idx == self.trigger_source(): self.send_ext_trigger_info()
 
     def send_trigger_delay(self, board_idx):
         trigger_delay = self.state.trigger_delay[board_idx]
@@ -513,6 +614,8 @@ class HardwareController:
                 self.missed_trigger_count += 1
                 if self.missed_trigger_count % 100 == 1:  # (don't flood the console if e.g. a sync cable is off)
                     print(f"Board(s) {waiting} did not get this trigger ({self.missed_trigger_count} times so far)")
+            if state.lvds_calibration_active and any(state.doexttrigecho) and not self.got_exception:
+                self._lvds_calibration_step(ready_event)  # (before the readout: the boards can't take another event)
 
         # Get data from all ready boards in parallel using thread pool
         thedata = [None] * self.num_board
@@ -552,9 +655,12 @@ class HardwareController:
         if state.plljustreset[board_idx] > -10:
             tt = 4  # calibrating the LVDS phase: capture right away, don't wait for a trigger (the data is a test pattern)
 
-        is_two_channel = state.dotwochannel[board_idx]
+        channeltype = state.dotwochannel[board_idx] + 2 * state.dooversample[board_idx]
+        if state.firmwareversion[board_idx] >= 33:
+            # catch the trigger from the board before (bit 3) or after (bit 2) on the falling edge of the clock
+            channeltype += 8 * state.lvds_falling[board_idx][0] + 4 * state.lvds_falling[board_idx][1]
 
-        self.usbs[board_idx].send(bytes([1, tt, is_two_channel + 2 * state.dooversample[board_idx], 99] +
+        self.usbs[board_idx].send(bytes([1, tt, channeltype, 99] +
                                        inttobytes(state.expect_samples + state.expect_samples_extra - state.triggerpos + 1)))
         triggercounter = self.usbs[board_idx].recv(4)
         # The reply is {sample_triggered (0-19), acqstate}, so bytes 2 and 3 are 0 and byte 0 is a triggerer state.
@@ -585,86 +691,6 @@ class HardwareController:
             state.downsamplemergingcounter[board_idx] = 0
         state.triggerphase[board_idx] = res[1]
 
-        # Handle external trigger echo delay calculation
-        if not state.doexttrig[board_idx] and any(state.doexttrigecho):
-            assert state.doexttrigecho.count(True) == 1, "Should only have one echoing board"
-
-            # Find the board we're echoing from
-            echoboard = -1
-            for theb in range(self.num_board):
-                if state.doexttrigecho[theb]:
-                    assert echoboard == -1, "Should only have one echoing board"
-                    echoboard = theb
-
-            assert echoboard != board_idx, "Echo board should not be current board"
-
-            # Track calibration cycles and handle timeout
-            if state.lvds_calibration_active:
-                state.lvds_calibration_cycles += 1
-                if state.lvds_calibration_cycles >= state.lvds_calibration_max_cycles:
-                    # Timeout - record error and move to next board or finish
-                    error_msg = f"Board {echoboard}: Calibration timed out after {state.lvds_calibration_max_cycles} cycles"
-                    print(f"  FAILED: {error_msg}")
-                    state.lvds_calibration_results.append(error_msg)
-                    state.doexttrigecho[echoboard] = False
-                    self._finish_lvds_calibration()
-                    return True  # Skip normal echo processing after timeout (the event itself is fine)
-
-            # Get the trigger delay measurement from firmware
-            if echoboard > board_idx:
-                # Forward echo: use Command 2, Subcommand 12 (phase_diff)
-                self.usbs[board_idx].send(bytes([2, 12, 100, 100, 100, 100, 100, 100]))
-                res = self.usbs[board_idx].recv(4)
-            else:
-                # Backward echo: use Command 2, Subcommand 13 (phase_diff_b)
-                self.usbs[board_idx].send(bytes([2, 13, 100, 100, 100, 100, 100, 100]))
-                res = self.usbs[board_idx].recv(4)
-            if len(res) < 4:
-                print(f"Board {board_idx}: short reply to the trigger delay request")
-                self.resync(board_idx)
-                return False
-
-            # Check if phase measurements are consistent
-            dont_demand_matching_lvdsphase = True
-            if res[0] == res[1] or dont_demand_matching_lvdsphase:
-                # Calculate delay in LVDS clock cycles
-                lvdstrigdelay = (res[0] + res[1]) / 4
-
-                # Check if delay is consistent with last measurement
-                if lvdstrigdelay == state.lastlvdstrigdelay[echoboard]:
-                    state.lvdstrigdelay[echoboard] = lvdstrigdelay
-                    # Delay is stable, turn off echo mode
-                    #print(f"lvdstrigdelay from board {board_idx} to echoboard {echoboard} is {lvdstrigdelay}")
-                    state.doexttrigecho[echoboard] = False
-
-                    # If calibration is active, record result and move to next board
-                    if state.lvds_calibration_active:
-                        direction = "backward" if echoboard < board_idx else "forward"
-                        result_str = f"Board {echoboard}: {lvdstrigdelay:.2f} cycles ({direction})"
-                        state.lvds_calibration_results.append(result_str)
-                        print(f"  OK: Board {echoboard} calibrated: {lvdstrigdelay:.2f} LVDS cycles ({direction})")
-
-                        # Move to next board
-                        state.lvds_calibration_current_idx += 1
-                        if state.lvds_calibration_current_idx < len(state.lvds_calibration_boards):
-                            # Start calibrating next board
-                            next_board = state.lvds_calibration_boards[state.lvds_calibration_current_idx]
-                            state.doexttrigecho[next_board] = True
-                            state.lastlvdstrigdelay[next_board] = -999
-                            state.lvds_calibration_cycles = 0
-                            #print(f"Calibrating Board {next_board}...")
-                        else:
-                            # All boards calibrated - finish up
-                            self._finish_lvds_calibration()
-
-                state.lastlvdstrigdelay[echoboard] = lvdstrigdelay
-            else:
-                # Phase measurements don't match - need to adjust phase alignment
-                # Only adjust phases after PLL calibration is complete to avoid interfering with ADC sampling phase calibration
-                if all(item <= -10 for item in state.plljustreset):
-                    # Adjust both clklvds (0) and clklvdsout (1) to align trigger signals
-                    self.do_phase(board_idx, plloutnum=0, updown=1, pllnum=0, quiet=True)
-                    self.do_phase(board_idx, plloutnum=1, updown=1, pllnum=0, quiet=True)
         return True
 
     def _get_data(self, board_idx):
@@ -728,22 +754,30 @@ class HardwareController:
                  state.dooversample[board_idx])
 
     def do_phase(self, board, plloutnum, updown, pllnum, quiet=False):
-        self.usbs[board].send(bytes([6, pllnum, int(plloutnum + 2), updown, 100, 100, 100, 100]))
-        if updown:
-            self.state.phasecs[board][pllnum][plloutnum] += 1
-        else:
-            self.state.phasecs[board][pllnum][plloutnum] -= 1
+        """
+        Steps the phase of a clock of a PLL of the board by a step (104 ps for pllmain, pllnum 0) later (updown) or
+        earlier. The next board's PLL runs off this board's c1 (pllmain's output 1, also the clock of the triggerer),
+        so a step of c1 would move all of the next board's clocks, its ADC's included, and so its samples in time: do
+        the opposite step on all of the next board's clocks, so that only this board's clock moves.
+        c1 also starts the phase detectors' measurements, which run on c3 (400 MHz): step c3 with it, so that they
+        always catch the start at the same edge of c3 (see phase_detector.v).
+        """
+        outs = [plloutnum, 3] if pllnum == 0 and plloutnum == 1 else [plloutnum]
+        for out in outs:
+            self.usbs[board].send(bytes([6, pllnum, int(out + 2), updown, 100, 100, 100, 100]))
+            self.state.phasecs[board][pllnum][out] += 1 if updown else -1
         if not quiet: print(
             f"phase for pllnum {pllnum} plloutnum {plloutnum} on board {board} now {self.state.phasecs[board][pllnum][plloutnum]}")
+        nxt = board + 1
+        if pllnum == 0 and plloutnum == 1 and nxt < self.num_board and self.use_external_clock[nxt]:
+            self.step_all_clocks(nxt, not updown)
 
     def calibrate_lvds_delays(self):
         """
-        Systematically calibrate LVDS trigger propagation delays for all boards.
-
-        This function sets up the calibration state and returns immediately. The actual
-        calibration runs asynchronously in the main event loop via _get_predata().
-
-        Results are printed to console as each board completes.
+        Calibrates the LVDS trigger delays of the other boards from the trigger board (see lvds_sync): each board in
+        turn echoes the trigger back, and the phase detectors measure the hop to it from its neighbour towards the
+        trigger board. Sets up the calibration and returns at once; it runs over the next events, in get_event
+        (_lvds_calibration_step).
 
         Returns:
             (success: bool, message: str) - immediate validation result
@@ -763,68 +797,190 @@ class HardwareController:
         print(f"=== LVDS Delay Calibration ===")
         print(f"Trigger source board: {trigger_board}")
 
-        # Get list of boards to calibrate
         ext_trig_boards = [i for i in range(self.num_board) if state.doexttrig[i]]
         if not ext_trig_boards:
             return (False, "Error: No boards in external trigger mode.\nAt least one board must use external trigger for calibration.")
 
-        #print(f"Other boards to calibrate: {ext_trig_boards}")
-
-        # Clear all previous echo modes and reset state
-        state.doexttrigecho = [False] * self.num_board
-        state.lastlvdstrigdelay = [0] * self.num_board
-
-        # Set up calibration state for event-driven progression
+        # Set up calibration state for event-driven progression, nearest boards first
         state.lvds_calibration_active = True
-        state.lvds_calibration_boards = ext_trig_boards.copy()
+        state.lvds_calibration_trigger_board = trigger_board
+        state.lvds_calibration_boards = sorted(ext_trig_boards, key=lambda b: abs(b - trigger_board))
         state.lvds_calibration_current_idx = 0
-        state.lvds_calibration_cycles = 0
         state.lvds_calibration_results = []
-
-        # Enable echo mode for the first board
-        first_board = state.lvds_calibration_boards[0]
-        state.doexttrigecho[first_board] = True
-        state.lastlvdstrigdelay[first_board] = -999  # Invalid value to force measurement
-        #print(f"Calibrating Board {first_board}...")
-
+        self.lvds_measured_boards = []
+        self._start_lvds_echo(state.lvds_calibration_boards[0])
         return (True, "Calibration started...")
+
+    def _start_lvds_echo(self, board):
+        """Has board echo the trigger back (from the next event on), for the LVDS delay calibration."""
+        state = self.state
+        state.doexttrigecho = [False] * self.num_board
+        state.doexttrigecho[board] = True
+        state.lvds_calibration_cycles = 0
+        self.lvds_readings = []
+        self.lvds_counts = None
+        self.lvds_flipped = False
+        self.lvds_implausible = False
+
+    def _abort_lvds_calibration(self):
+        """Stops the LVDS delay calibration (the boards keep the delays they had)."""
+        state = self.state
+        state.lvds_calibration_active = False
+        state.doexttrigecho = [False] * self.num_board
+        print("LVDS delay calibration stopped")
+
+    def _read_phase_detector(self, board, sub):
+        """A phase detector measurement of a board (command 2, 12 or 13): (ticks of 2.5 ns, count mod 4 or None), or
+        None."""
+        self.usbs[board].send(bytes([2, sub, 100, 100, 100, 100, 100, 100]))
+        res = self.usbs[board].recv(4)
+        if len(res) < 4:
+            print(f"Board {board}: short reply to the trigger delay request")
+            self.resync(board)
+            return None
+        return lvds_sync.decode_phase_diff(res, self.state.firmwareversion[board])
+
+    def _lvds_calibration_step(self, ready_event):
+        """
+        A step of the LVDS delay calibration, after an event (from get_event, before the boards are read out, so they
+        can't take another event in between): reads the phase detectors if both the trigger board and the echoing
+        board got the event.
+        """
+        state = self.state
+        E = state.doexttrigecho.index(True)
+        B = state.lvds_calibration_trigger_board
+        state.lvds_calibration_cycles += 1
+        if ready_event[B] and ready_event[E]:
+            if min(state.firmwareversion[b] for b in (B, E, lvds_sync.echo_partner(B, E))) >= 33:
+                if self._lvds_echo_reading(B, E): return
+            elif self._lvds_echo_reading_old(B, E): return
+        if state.lvds_calibration_cycles >= state.lvds_calibration_max_cycles:
+            error_msg = f"Board {E}: Calibration timed out after {state.lvds_calibration_max_cycles} cycles"
+            print(f"  FAILED: {error_msg}")
+            state.lvds_calibration_results.append(error_msg)
+            self._next_lvds_calibration_board()  # (it keeps its delay from before)
+
+    def _lvds_echo_reading(self, B, E):
+        """
+        Takes the hop to the echoing board E from its neighbour P towards the trigger board B: P's round trip and E's
+        time to catch and echo (see lvds_sync). Each must be a new measurement (their counts one up from the last
+        reading's), and two readings in a row must agree. If the trigger arrives at E close to its clock edge, E
+        catches it on the other edge from then on, and the hop is measured again. Returns True when the hop is done.
+        """
+        state = self.state
+        P = lvds_sync.echo_partner(B, E)
+        forward = E > B
+        side = 0 if forward else 1
+        rt = self._read_phase_detector(P, 12 if forward else 13)
+        catch = self._read_phase_detector(E, 13 if forward else 12)
+        if rt is None or catch is None:
+            self.lvds_readings, self.lvds_counts = [], None
+            return False
+        counts, last = (rt[1], catch[1]), self.lvds_counts
+        self.lvds_counts = counts
+        if last is None or any((c - l) % 4 != 1 for c, l in zip(counts, last)):
+            self.lvds_readings = []  # (not both measured this event's trigger: e.g. the first reading)
+            return False
+        if not lvds_sync.plausible_catch(catch[0], forward, state.lvds_falling[E][side]):
+            if not self.lvds_implausible:  # (once per board)
+                print(f"  Board {E}: implausible time to catch and echo the trigger ({catch[0]} ticks)")
+                self.lvds_implausible = True
+            self.lvds_readings = []
+            return False
+        reading = (rt[0], catch[0])
+        if self.lvds_readings and any(abs(a - b) > 0.5 for a, b in zip(reading, self.lvds_readings[-1])):
+            self.lvds_readings = []
+        self.lvds_readings.append(reading)
+        if len(self.lvds_readings) < 2: return False
+        rt_ticks = (self.lvds_readings[-1][0] + self.lvds_readings[-2][0]) / 2
+        catch_ticks = (self.lvds_readings[-1][1] + self.lvds_readings[-2][1]) / 2
+
+        falling = lvds_sync.wants_falling_edge(catch_ticks, forward)
+        if falling != state.lvds_falling[E][side] and not self.lvds_flipped:
+            phase = lvds_sync.arrival_phase_ns(catch_ticks, forward)
+            print(f"  Board {E}: the trigger from board {P} arrives {phase:.1f} ns after its clock edge: catching it on "
+                  f"the {'falling' if falling else 'rising'} edge")
+            state.lvds_falling[E][side] = falling
+            self.lvds_flipped = True  # (just once: the new edge can't be close to it too)
+            self.lvds_readings, self.lvds_counts = [], None
+            return False
+
+        hop = lvds_sync.hop_delay(rt_ticks, catch_ticks, forward, state.phasecs[P][0][1], state.phasecs[E][0][1])
+        state.lvds_hops[(P, E)] = hop
+        direction = "forward" if forward else "backward"
+        result_str = f"Board {E}: hop from board {P} {hop:.2f} units ({direction})"
+        state.lvds_calibration_results.append(result_str)
+        print(f"  OK: {result_str} (round trip {rt_ticks}, catch {catch_ticks} ticks)")
+        self.lvds_measured_boards.append(E)
+        self._next_lvds_calibration_board()
+        return True
+
+    def _lvds_echo_reading_old(self, B, E):
+        """As _lvds_echo_reading, for firmware before 33: the trigger board's round trip to E (two readings in a row
+        the same)."""
+        state = self.state
+        rt = self._read_phase_detector(B, 12 if E > B else 13)
+        if rt is None: return False
+        delay = lvds_sync.old_delay(rt[0])
+        if self.lvds_readings and self.lvds_readings[-1] == delay:
+            state.lvdstrigdelay[E] = delay
+            result_str = f"Board {E}: {delay:.2f} units ({'backward' if E < B else 'forward'})"
+            state.lvds_calibration_results.append(result_str)
+            print(f"  OK: {result_str}")
+            self.lvds_measured_boards.append(E)
+            self._next_lvds_calibration_board()
+            return True
+        self.lvds_readings = [delay]
+        return False
+
+    def _next_lvds_calibration_board(self):
+        """Moves the LVDS delay calibration on to its next board (after one was measured or timed out), or finishes."""
+        state = self.state
+        state.lvds_calibration_current_idx += 1
+        if state.lvds_calibration_current_idx < len(state.lvds_calibration_boards):
+            self._start_lvds_echo(state.lvds_calibration_boards[state.lvds_calibration_current_idx])
+        else:
+            state.doexttrigecho = [False] * self.num_board
+            self._finish_lvds_calibration()
+
+    def _lvds_delays_from_hops(self, trigger_board):
+        """The LVDS trigger delays of the other boards from the hops measured, {board: delay}, for the boards whose
+        hops from trigger_board are all known."""
+        state = self.state
+        out = {}
+        for board in range(self.num_board):
+            if board == trigger_board: continue
+            hs = lvds_sync.hops(trigger_board, board)
+            if all(h in state.lvds_hops for h in hs):
+                out[board] = lvds_sync.board_delay([state.lvds_hops[h] for h in hs])
+        return out
 
     def _finish_lvds_calibration(self):
         """
         Finalize LVDS calibration and print results.
-        Called from _get_predata() when all boards have been calibrated.
+        Called from _lvds_calibration_step when all boards have been calibrated (or timed out).
         """
         state = self.state
         state.lvds_calibration_active = False
-
         print("=== Calibration Complete ===")
-        # print("Measured delays:")
-        # for result in state.lvds_calibration_results:
-        #     print(f"  {result}")
-
-        #print("Applying board offset correction...")
-        for board in range(self.num_board):
+        if not self.lvds_measured_boards:
+            return  # nothing new: keep any saved calibration as it was
+        trigger_board = state.lvds_calibration_trigger_board
+        for board, delay in self._lvds_delays_from_hops(trigger_board).items():
             if state.doexttrig[board]:
-                state.lvdstrigdelay[board] -= 16 / 2.5
-                #print(f"  Board {board}: adjusted delay = {state.lvdstrigdelay[board]:.2f} cycles")
+                state.lvdstrigdelay[board] = delay
+                print(f"  Board {board}: LVDS trigger delay {delay:.2f} units of 2.5 ns")
 
         # Save this calibration set for the current trigger source board
-        trigger_board = [i for i in range(self.num_board) if not state.doexttrig[i]][0]
-        state.lvds_calibration_sets[trigger_board] = {}
-        for board in range(self.num_board):
-            if state.doexttrig[board]:
-                state.lvds_calibration_sets[trigger_board][board] = state.lvdstrigdelay[board]
-        #print(f"Saved LVDS calibration for trigger source board {trigger_board}")
-
+        state.lvds_calibration_sets[trigger_board] = {board: state.lvdstrigdelay[board]
+                                                      for board in range(self.num_board) if state.doexttrig[board]}
         # Update trigger info for all ext-trig boards since lvdstrigdelay values changed
-        #print("Updating firmware trigger positions...")
-        for board in range(self.num_board):
-            if state.doexttrig[board]:
-                self.send_trigger_info(board)
+        self.send_ext_trigger_info()
 
     def restore_lvds_calibration(self, trigger_board):
         """
-        Restore previously saved LVDS calibration for a specific trigger source board.
+        Restore previously saved LVDS calibration for a specific trigger source board: the delays saved for it, or
+        else ones from the hops measured before (with other trigger boards), if all are known.
 
         Args:
             trigger_board: The board index that will be the trigger source
@@ -833,49 +989,69 @@ class HardwareController:
             bool: True if calibration was restored, False if no saved calibration exists
         """
         state = self.state
-
-        if trigger_board not in state.lvds_calibration_sets:
-            return False
-
-        saved_calibration = state.lvds_calibration_sets[trigger_board]
-
-        # Restore the saved delays
+        saved_calibration = state.lvds_calibration_sets.get(trigger_board)
+        if saved_calibration is None:
+            from_hops = self._lvds_delays_from_hops(trigger_board)
+            if len(from_hops) < self.num_board - 1: return False
+            saved_calibration = state.lvds_calibration_sets[trigger_board] = from_hops
         for board, delay in saved_calibration.items():
             state.lvdstrigdelay[board] = delay
-
         # Update trigger info for all boards with restored delays
-        for board in saved_calibration.keys():
-            self.send_trigger_info(board)
-
-        # print(f"Restored LVDS calibration for trigger source board {trigger_board}")
-        # for board, delay in saved_calibration.items():
-        #     print(f"  Board {board}: {delay:.2f} cycles")
-
+        self.send_ext_trigger_info()
         return True
 
     def update_firmware(self, board_idx, verify_only=False, progress_callback=None):
         print(f"Starting firmware update on board {board_idx}...")
-        firmwarepath = "../adc board firmware/output_files/coincidence_auto.rpd"
-        if not os.path.exists(firmwarepath):
-            firmwarepath = "../../../adc board firmware/output_files/coincidence_auto.rpd"
-            if not os.path.exists(firmwarepath):
-                print("coincidence_auto.rpd was not found!")
-                return False, "Firmware file not found."
+        # Next to the software directory (in the repository, and in the release zips next to (OS)_HaasoscopeProQt), found
+        # from the application's directory, so it doesn't matter where it was started from; then the old guesses relative
+        # to the current directory.
+        firmware = os.path.join("adc board firmware", "output_files", "coincidence_auto.rpd")
+        candidates = [os.path.join(get_pwd(), "..", firmware), os.path.join("..", firmware),
+                      os.path.join("..", "..", "..", firmware)]
+        firmwarepath = next((path for path in candidates if os.path.exists(path)), None)
+        if firmwarepath is None:
+            print(f"coincidence_auto.rpd was not found! Looked in: {', '.join(os.path.abspath(p) for p in candidates)}")
+            return False, "Firmware file not found."
 
         starttime = time.time()
+        usb = self.usbs[board_idx]
 
         # disable clkout on all boards
         for i in reversed(range(self.num_board)): clkout_ena(self.usbs[i], i, False)
         time.sleep(.1)
+        try:
+            return self._write_and_verify_firmware(usb, firmwarepath, verify_only, starttime, progress_callback)
+        except FlashError as e:
+            print(f"Firmware {'verification' if verify_only else 'update'} failed: {e}")
+            answering = flash_resync(usb)
+            if progress_callback:
+                progress_callback("Failed!", 100, 100)
+            if verify_only:
+                return False, f"Verification failed: {e}."
+            if not answering:
+                return False, (f"Firmware update failed: {e}, and the board no longer answers. Its flash memory is "
+                               f"only partly written, so the board can't start after it is powered off.")
+            return False, (f"Firmware update failed: {e}. The board still runs its old firmware, but its flash memory "
+                           f"is only partly written: try the update again now, before powering the board off.")
+        finally:
+            # reenable clkout for all but the last board
+            for i in range(self.num_board): clkout_ena(self.usbs[i], i, i<(self.num_board-1) )
 
+    FLASH_ERASE_TIMEOUT = 60  # seconds (a bulk erase takes about 5 s)
+
+    def _write_and_verify_firmware(self, usb, firmwarepath, verify_only, starttime, progress_callback):
+        """Erases and writes the firmware (unless verify_only), then reads it back. Returns (success, message); raises
+        FlashError if the board doesn't confirm a step."""
         if not verify_only:
             if progress_callback:
                 progress_callback("Erasing flash...", 0, 100)
             print("Erasing flash...")
-            flash_erase(self.usbs[board_idx])
+            flash_erase(usb)
             # Poll flash_busy and update progress
             busy_count = 0
-            while flash_busy(self.usbs[board_idx], doprint=False) > 0:
+            while flash_busy(usb, doprint=False) > 0:
+                if time.time() - starttime > self.FLASH_ERASE_TIMEOUT:
+                    raise FlashError(f"the flash was still busy erasing after {self.FLASH_ERASE_TIMEOUT} s")
                 time.sleep(.1)
                 busy_count += 1
                 if progress_callback and busy_count % 5 == 0:  # Update every 0.5 seconds
@@ -895,12 +1071,11 @@ class HardwareController:
                     percent = int(100 * current / total)
                     progress_callback(f"Writing firmware... ({current}/{total} bytes)", percent, 100)
 
-            writtenbytes = flash_writeall_from_file(self.usbs[board_idx], firmwarepath,
-                                                    do_write=True, progress_callback=write_progress)
+            writtenbytes = flash_writeall_from_file(usb, firmwarepath, do_write=True, progress_callback=write_progress)
             print(f"Write took {time.time() - starttime:.3f} seconds total.")
         else:
             # For verify-only, just read the file
-            writtenbytes = flash_writeall_from_file(self.usbs[board_idx], firmwarepath, do_write=False)
+            writtenbytes = flash_writeall_from_file(usb, firmwarepath, do_write=False)
 
         # Verifying with progress
         if progress_callback:
@@ -912,10 +1087,7 @@ class HardwareController:
                 percent = int(100 * current / total)
                 progress_callback(f"Verifying... (block {current}/{total})", percent, 100)
 
-        readbytes = flash_readall(self.usbs[board_idx], progress_callback=verify_progress)
-
-        # reanable clkout for all but the last board
-        for i in range(self.num_board): clkout_ena(self.usbs[i], i, i<(self.num_board-1) )
+        readbytes = flash_readall(usb, progress_callback=verify_progress)
 
         if writtenbytes == readbytes:
             print("Verified!")
@@ -924,13 +1096,13 @@ class HardwareController:
             if verify_only:
                 return True, f"Verified! Update took {time.time() - starttime:.3f}s."
             else:
-                reload_firmware(self.usbs[board_idx])
+                reload_firmware(usb)
                 return True, f"Verified! Update took {time.time() - starttime:.3f}s. Restart software."
         else:
-            print("Verification failed!")
-            if progress_callback:
-                progress_callback("Verification failed!", 100, 100)
-            return False, "Verification failed!"
+            first = next((i for i, (w, r) in enumerate(zip(writtenbytes, readbytes)) if w != r),
+                         min(len(writtenbytes), len(readbytes)))
+            raise FlashError(f"the flash differs from the firmware file from byte {first} on"
+                             + (f" (read {len(readbytes)} of {len(writtenbytes)} bytes)" if len(readbytes) != len(writtenbytes) else ""))
 
     def force_split(self, board_idx, is_split):
         """Directly commands the clock splitter state."""

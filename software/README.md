@@ -7,6 +7,10 @@ Python-based oscilloscope software for the HaasoscopePro hardware.
 ### Installation
 
 ```bash
+# On recent Linux and macOS, first make and activate a virtual environment (else pip fails with
+# "externally-managed-environment"); activate it again in each new terminal:
+python3 -m venv ~/venv && source ~/venv/bin/activate
+
 # Install dependencies from requirements file
 pip install -r requirements.txt
 
@@ -124,6 +128,11 @@ When multiple boards are connected, the system automatically calibrates and comp
 2. Switch trigger sources as needed using keyboard shortcuts or UI - calibration is fully automatic!
 
 **Manual calibration** is also available via **Calibration → Board LVDS delays** menu.
+
+The boards' clocks are chained too (each board runs off the clock of the board before): the software keeps every
+board's ADC samples in step when it adjusts a board's clocks, resets the boards after a board whose PLL it resets, and
+checks every few seconds that each board still gets the clock of the board before (e.g. after a sync cable was
+unplugged).
 
 For detailed technical information, see [EXTTRIG_ECHO_CALIBRATION.md](EXTTRIG_ECHO_CALIBRATION.md).
 
@@ -445,11 +454,14 @@ windowspyinstaller.bat
 # macOS
 ./macpyinstaller.sh
 
-# Linux
+# Linux (uses ~/venv/bin/python3; set PYTHON to use another)
 ./linuxpyinstaller.sh
 ```
 
-Executables are created in `dist/` directory.
+Each makes `../../HaasoscopePro_<OS>/HaasoscopePro_<OS>.zip` (outside the repository), with the program in
+`<OS>_HaasoscopeProQt/` and the firmware in `adc board firmware/`. `python test/smoke_test_package.py <zip>` tests one.
+Release builds are made by GitHub Actions instead (see "Making a release" in the main README), with the package
+versions in `requirements-build.txt`.
 
 ### Adding New Per-Channel Settings
 

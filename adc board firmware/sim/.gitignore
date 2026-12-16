@@ -1,0 +1,15 @@
+command_processor_sim.v
+command_processor_tb.vvp
+command_processor_tb.log
+acquisition_tb.vvp
+acquisition_plan_*.txt
+acquisition_dump_*.txt
+acquisition_tb_*.log
+acquisition_check.log
+acquisition_check.json
+multiboard_tb.vvp
+phase_detector_tb.vvp
+multiboard_plan_*.txt
+multiboard_dump_*.txt
+multiboard_check.log
+__pycache__/

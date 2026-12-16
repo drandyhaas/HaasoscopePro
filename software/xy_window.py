@@ -1,5 +1,6 @@
 # xy_window.py
 
+import numpy as np
 import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtWidgets
 from PyQt5.QtGui import QColor
@@ -231,49 +232,50 @@ class XYWindow(QtWidgets.QWidget):
                     return QColor(math_def['color'])
         return QColor('grey')  # Default color if not found
 
+    def _channel_trace(self, channel):
+        """Returns (times, values) of a channel, or None if it has no data yet.
+
+        Physical channels come from the plot manager's processed data before display resampling, which holds
+        only the samples taken (in two-channel mode the raw arrays are only half filled), on the channel's own
+        time axis. Math channels come as calculated.
+        """
+        if isinstance(channel, str):
+            return self.math_results.get(channel)
+        data = getattr(self.plot_manager, 'stabilized_data_noresamp', None)
+        if data is None or not 0 <= channel < len(data):
+            return None
+        return data[channel]
+
     def update_xy_plot(self, xydata, math_results=None):
         """Update the XY plot with new data.
 
         Args:
-            xydata: The full xydata array from main_window
+            xydata: The full xydata array from main_window (unused: physical channels are read from the plot
+                manager's processed data, see _channel_trace)
             math_results: Optional dictionary mapping math channel names to (x_data, y_data) tuples
         """
         # Store math results for later use
         if math_results is not None:
             self.math_results = math_results
 
-        # Get data for X channel
-        if isinstance(self.x_channel, str):
-            # Math channel
-            if self.x_channel in self.math_results:
-                x_data = self.math_results[self.x_channel][1]  # Use Y data (voltage)
-            else:
-                return  # Math channel not available yet
-        else:
-            # Physical channel
-            if self.x_channel < len(xydata):
-                x_data = xydata[self.x_channel][1]  # Use Y data (voltage) from X channel
-            else:
-                return
+        x_trace = self._channel_trace(self.x_channel)
+        y_trace = self._channel_trace(self.y_channel)
+        if x_trace is None or y_trace is None:
+            return  # Channel not available yet
+        (tx, vx), (ty, vy) = x_trace, y_trace
+        if len(tx) == 0 or len(ty) == 0:
+            return
 
-        # Get data for Y channel
-        if isinstance(self.y_channel, str):
-            # Math channel
-            if self.y_channel in self.math_results:
-                y_data = self.math_results[self.y_channel][1]  # Use Y data (voltage)
-            else:
-                return  # Math channel not available yet
+        if len(tx) == len(ty) and np.array_equal(tx, ty):
+            x_data, y_data = vx, vy
         else:
-            # Physical channel
-            if self.y_channel < len(xydata):
-                y_data = xydata[self.y_channel][1]  # Use Y data (voltage) from Y channel
-            else:
-                return
-
-        # Make sure arrays are the same length
-        min_len = min(len(x_data), len(y_data))
-        x_data = x_data[:min_len]
-        y_data = y_data[:min_len]
+            # The channels have different time axes (other sample rate or resampling, time skew, other board):
+            # pair values from the same times. Use the coarser of the two time axes, within the time both
+            # cover, and interpolate both channels onto it.
+            t = ty if len(ty) < len(tx) else tx
+            t = t[(t >= max(tx[0], ty[0])) & (t <= min(tx[-1], ty[-1]))]
+            x_data = np.interp(t, tx, vx)
+            y_data = np.interp(t, ty, vy)
 
         self.xy_line.setData(x=x_data, y=y_data, skipFiniteCheck=True)
 

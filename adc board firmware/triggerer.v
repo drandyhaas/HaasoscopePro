@@ -65,7 +65,6 @@ reg         auxtrigout = 0;
 integer     eventtimecounter = 0;
 reg [1:0]   forwardsbackwardsexttrig = 0;
 reg thebit, gotzerobit;
-reg [3:0]   extra_trigger_delay = 0;
 
 // synced inputs from other clocks
 reg signed [11:0] lowerthresh_sync = 0;
@@ -85,8 +84,29 @@ reg [7:0]   downsamplemerging_sync = 0;
 reg [4:0]   downsample_sync = 0;
 reg         triggerlive_sync = 0;
 reg         didreadout_sync = 0;
-reg         exttrigin_sync = 0, exttrigin_sync_last = 0, exttrig_rising = 0;
+// The SMA trigger input, one clock after it is caught in [0], ..., four clocks after in [3] and five in [4]. The
+// trigger uses [3] (and [4] as the clock before): three clocks later than the input is caught, which is about when the
+// ADC's samples of that moment reach the triggerer (and are written to RAM). So the trigger's RAM address holds the
+// samples of the moment it came, at any downsampling, and the boards it triggers over LVDS are told then too.
+// (Before, the trigger was taken right away and its address moved 3 RAM words on, which is 3 clocks only without
+// downsampling; and the other boards were told 3 clocks early, so they sat 3 RAM words off.)
+reg [4:0]   exttrigin_pipe = 0;
+reg         exttrig_rising = 0;
 reg         lvdsin_trig_sync = 0, lvdsin_trig_b_sync = 0;
+// The LVDS triggers from the next board in the chain (lvdsin_trig_b) and from the board before (lvdsin_trig) caught
+// on the falling edge of the clock. With channeltype bit 2 (for lvdsin_trig_b) or bit 3 (lvdsin_trig) set, the
+// triggerer takes them from here, half a clock later, instead of straight from the pins on the rising edge. The
+// software sets a bit when the trigger arrives close to the rising edge, where it would be caught a clock early or late
+// at random (it measures where with the phase detectors). A trigger from the next board arrives at a time that depends
+// on twice the cable delay (this board's clock goes to that board, whose trigger comes back), so that can happen. One
+// from the board before comes with that board's clock, the one this board runs on, so it arrives a fixed time after
+// the rising edge, with margin, unless the cable delays its pair differently from the clock's pair (as long Ethernet
+// cables can, by several ns).
+reg         lvdsin_trig_fall = 0, lvdsin_trig_b_fall = 0;
+always @ (negedge clklvds) begin
+   lvdsin_trig_fall   <= lvdsin_trig;
+   lvdsin_trig_b_fall <= lvdsin_trig_b;
+end
 reg [1:0]   firstlast_sync = 0;
 
 //auxout is debugout[10], SMA out on back panel
@@ -131,11 +151,10 @@ always @ (posedge clklvds) begin
    channeltype_sync       <= channeltype;
    downsamplemerging_sync <= downsamplemerging;
    downsample_sync        <= downsample;
-   exttrigin_sync         <= exttrigin;
-   exttrigin_sync_last    <= exttrigin_sync; // remember for next cycle
+   exttrigin_pipe         <= {exttrigin_pipe[3:0], exttrigin};
    eventtimecounter       <= eventtimecounter + 1;
-   lvdsin_trig_sync       <= lvdsin_trig;
-   lvdsin_trig_b_sync     <= lvdsin_trig_b;
+   lvdsin_trig_sync       <= channeltype_sync[3] ? lvdsin_trig_fall : lvdsin_trig;
+   lvdsin_trig_b_sync     <= channeltype_sync[2] ? lvdsin_trig_b_fall : lvdsin_trig_b;
    firstlast_sync         <= firstlast;
 
    if (acqstate==251 || acqstate==0) begin
@@ -179,7 +198,6 @@ always @ (posedge clklvds) begin
       auxtrigout <= 0;
       tot_counter <= 0;
       trigger_holdoff_counter <= 0;
-      extra_trigger_delay <= 0;
       sample_triggered = 0;
       sample1_triggered <= 0;
       sample2_triggered <= 0;
@@ -221,10 +239,7 @@ always @ (posedge clklvds) begin
             8'd2 : acqstate <= 8'd1; // threshold trigger falling edge
             8'd3 : acqstate <= 8'd5; // external trigger from another board over LVDS
             8'd4 : acqstate <= 8'd6; // auto trigger (forces waveform capture unconditionally)
-            8'd5 : begin
-               acqstate <= 8'd7; // external trigger, like from back panel SMA
-               extra_trigger_delay = 4'd3;
-            end
+            8'd5 : acqstate <= 8'd7; // external trigger, like from back panel SMA
             8'd30: acqstate <= 8'd5; // external trigger from another board over LVDS, with echo sent back
          endcase
       end
@@ -335,7 +350,10 @@ always @ (posedge clklvds) begin
                      lvdsout_trig_b = 1'b1; // and backwards
                      acqstate <= 8'd250; // fire trigger
                   end
-                  else acqstate <= 8'd242; // wait, then fire trigger
+                  else begin // wait, then fire trigger
+                     ram_address_triggered <= ram_wr_address - triggerToT_sync; // (242 adds the delay)
+                     acqstate <= 8'd242;
+                  end
                end
             end
             else begin
@@ -351,6 +369,13 @@ always @ (posedge clklvds) begin
          end
          else begin
             tot_counter<=0; // if we didn't pass, reset the counter
+            // and forget an earlier pass (one too short for the time over threshold), so that the trigger's time is
+            // taken from the pass that fires it: else the next trigger would be placed where the short pass was
+            downsamplemergingcounter_triggered <= -8'd1;
+            sample1_triggered <= 0;
+            sample2_triggered <= 0;
+            sample3_triggered <= 0;
+            sample4_triggered <= 0;
             
             // count how long we fail to pass the threshold for (but don't roll over)
             if (downsamplecounter[downsample_sync] && (downsamplemergingcounter==downsamplemerging_sync) && (trigger_holdoff_counter!=8'hff) ) trigger_holdoff_counter <= trigger_holdoff_counter + 8'd1;
@@ -392,19 +417,26 @@ always @ (posedge clklvds) begin
    7: begin // external trigger from the back panel SMA (5)
       if (current_active_trigger_type != triggertype_sync) acqstate <= 0;
       else begin
-         if (exttrigin_sync && !exttrigin_sync_last) exttrig_rising=1'b1; // remember seeing rising edge of exttrigin_sync
-         if (exttrig_rising && exttrigin_sync) tot_counter <= tot_counter + 8'd1; // keep counting while exttrigin is high
-         else tot_counter<=0; // if exttrigin goes low, reset counter
+         // (the input as delayed by exttrigin_pipe, see there)
+         if (exttrigin_pipe[3] && !exttrigin_pipe[4]) exttrig_rising=1'b1; // remember seeing a rising edge
+         // keep counting while the input is high, in RAM words as for the edge trigger (and as the software sets it)
+         if (exttrig_rising && exttrigin_pipe[3]) begin
+            if (downsamplecounter[downsample_sync] && downsamplemergingcounter==downsamplemerging_sync) tot_counter <= tot_counter + 8'd1;
+         end
+         else tot_counter<=0; // if the input goes low, reset counter
          if (exttrig_rising && tot_counter>=triggerToT_sync) begin
             downsamplemergingcounter_triggered <= downsamplemergingcounter; // remember the downsample that we were on when we got this trigger
             sample_triggered = 0; // we didn't measure the trigger edge - going to be some jitter unfortunately
             if (trigger_delay_sync==8'd0) begin // if we're not doing trigger delay, fire immediately
-               ram_address_triggered <= ram_wr_address - triggerToT_sync + extra_trigger_delay; // remember where the trigger happened, + trigger delay
+               ram_address_triggered <= ram_wr_address - triggerToT_sync; // remember where the trigger happened
                lvdsout_trig = 1'b1; // tell the others forwards
                lvdsout_trig_b = 1'b1; // tell the others backwards
                acqstate <= 8'd250; // fire trigger
             end
-            else acqstate <= 8'd242; // wait, then fire trigger
+            else begin // wait, then fire trigger
+               ram_address_triggered <= ram_wr_address - triggerToT_sync; // (242 adds the delay)
+               acqstate <= 8'd242;
+            end
          end
       end
    end
@@ -413,7 +445,10 @@ always @ (posedge clklvds) begin
       if (downsamplecounter[downsample_sync]) begin // && downsamplemergingcounter==downsamplemerging_sync
          if (downsamplemergingcounter==downsamplemergingcounter_triggered) begin
             if (trigger_delay_counter>=trigger_delay_sync) begin
-               ram_address_triggered <= ram_wr_address - triggerToT_sync + extra_trigger_delay; // remember where the trigger happened
+               // where the trigger happened, plus the delay in RAM words. (Not the address now, less the time over
+               // threshold: with downsample > 0 this clock can be in the trigger's group or the next one, depending on
+               // where in the group the trigger came, so the readout would jump by a RAM word from event to event.)
+               ram_address_triggered <= ram_address_triggered + trigger_delay_sync;
                lvdsout_trig = 1'b1; // tell the others, important to do this on the right downsamplemergingcounter
                lvdsout_trig_b = 1'b1; // and backwards
                acqstate <= 8'd250; // trigger
