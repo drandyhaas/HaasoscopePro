@@ -325,6 +325,16 @@ def lvds_coarse_words(state, board_idx):
     return int(8 * state.lvdstrigdelay[board_idx] / 40 / state.downsamplefactor)
 
 
+def interleaving_doubles_rate(state, board_idx):
+    """
+    Whether board_idx's oversampling pair is drawn interleaved at twice the sample rate. Only at the full rate: the
+    second board samples half a full-rate sample after the first, so when downsampling its samples are not half a
+    stored sample after the first board's, and the pair is drawn as the average of its two boards instead, at the
+    first board's rate (see PlotManager.update_plots).
+    """
+    return bool(state.dointerleaved[board_idx]) and state.downsamplefactor == 1
+
+
 # #############################################################################
 # DataProcessor Class
 # #############################################################################
@@ -608,7 +618,7 @@ class DataProcessor:
         k = np.arange(n)
 
         uspersample = self.state.downsamplefactor / self.state.samplerate / 1000.
-        if self.state.dointerleaved[board_idx]:
+        if interleaving_doubles_rate(self.state, board_idx):
             uspersample /= 2
         elif self.state.dotwochannel[board_idx]:
             uspersample *= 2
@@ -686,7 +696,7 @@ class DataProcessor:
                 sampling_rate = (state.samplerate * 1e9) / state.downsamplefactor
                 if state.dotwochannel[board_index]: sampling_rate /= 2
                 # Account for interleaved mode - doubles the sample rate
-                if state.dointerleaved[board_index]: sampling_rate *= 2
+                if interleaving_doubles_rate(state, board_index): sampling_rate *= 2
                 # Account for resampling - if resampling is applied, it increases sample density and effective sampling rate
                 if state.doresamp[channel_index] > 1: sampling_rate *= state.doresamp[channel_index]
             found_freq = find_fundamental_frequency_scipy(y_data, sampling_rate)

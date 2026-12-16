@@ -9,8 +9,7 @@ import time
 from collections import deque
 import colorsys
 from scipy.signal import resample, resample_poly, filtfilt, savgol_filter
-from scipy.interpolate import interp1d
-from data_processor import find_crossing_distance, trigger_threshold, pulse_stabilizer_level
+from data_processor import find_crossing_distance, trigger_threshold, pulse_stabilizer_level, interleaving_doubles_rate
 from cursor_manager import CursorManager
 from heatmap_manager import HeatmapManager
 import math
@@ -60,6 +59,29 @@ def add_secondary_axis(plot_item, conversion_func, **axis_args):
 
     axis.update_function = update_proxy_view
     return axis
+
+
+def interleaved_trace(s, board_idx, xy_data, xydatainterleaved):
+    """
+    The trace of the oversampling pair of the even board board_idx, interleaved: (x, y).
+    The second board samples half a full-rate sample after the first (as the oversample alignment sets it up). Its
+    samples go on the first board's time axis, which has the board stabilizer's shift for this event (the second
+    board, triggered by the first or with it, has the same). At the full rate the two boards' samples alternate, at
+    twice the rate (they are also kept in xydatainterleaved[board_idx]). When downsampling the two boards' samples are
+    only half a full-rate sample apart, not half a sample as stored, so alternating them would draw a staircase: the
+    trace is then their average, at the time between them.
+    """
+    li = board_idx * s.num_chan_per_board
+    primary_x, primary_data = xy_data[li][0], xy_data[li][1]
+    secondary_data = xy_data[li + s.num_chan_per_board][1]
+    half_sample = 0.5 / s.nsunits / s.samplerate  # half a full-rate sample, in the axis' units
+    if interleaving_doubles_rate(s, board_idx):
+        xydatainterleaved[board_idx][0][0::2] = primary_x
+        xydatainterleaved[board_idx][0][1::2] = primary_x + half_sample
+        xydatainterleaved[board_idx][1][0::2] = primary_data
+        xydatainterleaved[board_idx][1][1::2] = secondary_data
+        return xydatainterleaved[board_idx][0].copy(), xydatainterleaved[board_idx][1].copy()
+    return primary_x + 0.5 * half_sample, 0.5 * (primary_data + secondary_data)
 
 
 # #############################################################################
@@ -387,18 +409,7 @@ class PlotManager(pg.QtCore.QObject):
             # --- LOGIC FOR INTERLEAVED BOARDS ---
             else:
                 if li % 4 == 0:
-                    primary_data = xy_data[li][1]
-                    secondary_data = xy_data[li + s.num_chan_per_board][1]
-                    xydatainterleaved[board_idx][1][0::2] = primary_data
-                    xydatainterleaved[board_idx][1][1::2] = secondary_data
-
-                    x_interleaved = xydatainterleaved[board_idx][0]
-                    y_interleaved = xydatainterleaved[board_idx][1]
-
-                    # Interpolate to create a smooth, high-density trace
-                    xdatanew = np.linspace(x_interleaved.min(), x_interleaved.max(), len(x_interleaved))
-                    f_int = interp1d(x_interleaved, y_interleaved, kind='linear', bounds_error=False, fill_value=0.0)
-                    ydatanew = f_int(xdatanew)
+                    xdatanew, ydatanew = interleaved_trace(s, board_idx, xy_data, xydatainterleaved)
 
             if xdatanew is None:
                 continue  # Skip if no data for this line (e.g., secondary interleaved line)
@@ -1098,7 +1109,7 @@ class PlotManager(pg.QtCore.QObject):
             min_x, max_x = first_line_item.xData.min(), first_line_item.xData.max()
 
             board_idx = channel_idx // s.num_chan_per_board
-            num_points = s.expect_samples * 40 * (2 if s.dointerleaved[board_idx] else 1)
+            num_points = s.expect_samples * 40 * (2 if interleaving_doubles_rate(s, board_idx) else 1)
             # Account for doresamp - the stored lines are already resampled, so we need to match that resolution
             if s.doresamp[channel_idx]:
                 num_points *= s.doresamp[channel_idx]
