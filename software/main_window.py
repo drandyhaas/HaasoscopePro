@@ -1247,7 +1247,7 @@ class MainWindow(TemplateBaseClass):
                 if self.ui.actionAuto_oversample_alignment.isChecked():
                     self.set_interleaved(cal_board, True)  # (the pair calibrated, not the active board's)
             elif done is None:
-                print("Autocalibration failed to find edges in the data.")
+                print(self.autocalib_collector.failure or "Autocalibration failed to find edges in the data.")
                 self.end_autocalibration()
 
     def end_autocalibration(self):

@@ -24,9 +24,14 @@ class AutocalibrationCollector:
         self.TAD_PER_HALF_SAMPLE = 1.0 # to change unit from TAD to time (ns)
         self.was_drawing = None
         self.pending = []  # even boards of the pairs to calibrate next (asked for while this one runs)
+        self.failure = None  # why it stopped, when it did (else MainWindow says no edges were found)
 
     def collect_event_data(self):
         """Called by update_plot_loop to collect data from the current event."""
+
+        if self.s.downsamplefactor != 1:  # (see autocalibration)
+            self.failure = "Autocalibration stopped: the time base was changed to one that downsamples"
+            return None
 
         #calibrate mean and RMS, which could affect edges slightly
         do_meanrms_calibration(self.main_window)
@@ -142,6 +147,13 @@ def autocalibration(main_window, num_events=100, board=None):
     if board % 2 == 1 or board + 1 >= s.num_board or not s.dooversample[board]:
         print("Error: Please select the even-numbered board of an oversampling pair (e.g., 0, 2) to calibrate.")
         s.triggerautocalibration[board] = False  # (don't retry every event)
+        return
+    if s.downsamplefactor != 1:
+        # It measures the second board's delay in samples as stored, taking them for samples at the full rate: when
+        # downsampling it would set a wrong fine delay (TAD) and trigger offset
+        print("Autocalibration needs the full sample rate: choose a time base without downsampling, and run the "
+              "oversample alignment again.")
+        s.triggerautocalibration[board] = False
         return
 
     running = getattr(main_window, 'autocalib_collector', None)
