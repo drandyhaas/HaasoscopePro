@@ -138,6 +138,7 @@ class MainWindow(TemplateBaseClass):
         self.status_timer.timeout.connect(self.update_status_bar)
         self.fan_timer = QtCore.QTimer()
         self.fan_timer.timeout.connect(self.periodic_hardware_check)
+        self.firmware_operation_in_progress = False  # (see run_firmware_operation)
 
         # 7. Run the main initialization and hardware setup sequence
         if self.state.num_board > 0:
@@ -245,8 +246,9 @@ class MainWindow(TemplateBaseClass):
         self.ui.rollingButton.setChecked(bool(self.state.isrolling))
         self.ui.rollingButton.setText(" Auto " if self.state.isrolling else " Normal ")
         self.ui.runButton.setText(" Run ")
-        self.controller.update_fan() # update fan once right away
-        self.fan_timer.start(10031) # every 10 seconds or so afterwares
+        if not self.firmware_operation_in_progress:  # (it can run during the startup firmware offer's flashing)
+            self.controller.update_fan() # update fan once right away
+            self.fan_timer.start(10031) # every 10 seconds or so afterwares
         self.ui.actionPan_and_zoom.setChecked(False)
         self.plot_manager.set_pan_and_zoom(False)
         self.ui.linewidthBox.setValue(self.state.line_width)
@@ -2578,15 +2580,36 @@ class MainWindow(TemplateBaseClass):
         first that fails), with a progress dialog, then says how it went. After a successful update the board loads the
         new firmware (see HardwareController.update_firmware), and acquisition stays off until the program is
         restarted."""
-        from PyQt5.QtWidgets import QProgressDialog
-        from PyQt5.QtCore import Qt
-
         if not self.state.paused: self.dostartstop()  # Pause
 
         # Prepare boards: disable rolling and set all to external trigger to prevent lvdsout_trig generation
         self._prepare_boards_for_firmware_operation()
 
-        results, updated = [], 0
+        results = []
+        self.run_firmware_operation(lambda: self._update_firmware_loop(boards, results))
+        updated = sum(1 for ok, _ in results if ok)
+        results = [message for _, message in results]
+        if updated: self.ui.runButton.setEnabled(False)
+        QMessageBox.information(self, "Firmware Update", "\n".join(results))
+
+    def run_firmware_operation(self, operation):
+        """Runs operation(), which writes or reads boards' flash memory, with everything else that talks to the boards
+        held off: the periodic fan and LVDS check, and the startup fan reading. (The progress dialog's processEvents
+        would otherwise run them in between the flash commands, which garbles both, and can wait for ever on a board
+        that isn't set up.)"""
+        fan_timer_was_active = self.fan_timer.isActive()
+        self.fan_timer.stop()
+        self.firmware_operation_in_progress = True
+        try:
+            return operation()
+        finally:
+            self.firmware_operation_in_progress = False
+            if fan_timer_was_active: self.fan_timer.start(10031)
+
+    def _update_firmware_loop(self, boards, results):
+        """Updates the boards one after the other, appending (success, message) to results; stops at a failure."""
+        from PyQt5.QtWidgets import QProgressDialog
+        from PyQt5.QtCore import Qt
         for n, board in enumerate(boards):
             # Create progress dialog
             title = "Firmware Update" + (f" (board {board}, {n + 1} of {len(boards)})" if len(boards) > 1 else "")
@@ -2604,13 +2627,9 @@ class MainWindow(TemplateBaseClass):
 
             success, message = self.controller.update_firmware(board, progress_callback=progress_callback)
             progress.close()
-            results.append(f"Board {board}: {message}" if len(boards) > 1 else message)
+            results.append((success, f"Board {board}: {message}" if len(boards) > 1 else message))
             if not success:
                 break
-            updated += 1
-
-        if updated: self.ui.runButton.setEnabled(False)
-        QMessageBox.information(self, "Firmware Update", "\n".join(results))
 
     # A file listing the firmware versions whose update the user chose to skip
     FIRMWARE_SKIP_FILE = os.path.join(os.path.expanduser("~"), ".haasoscope_pro_firmware_skip")
@@ -2718,7 +2737,8 @@ class MainWindow(TemplateBaseClass):
             progress.setValue(value)
             QtWidgets.QApplication.processEvents()  # Allow UI to update
 
-        success, message = self.controller.update_firmware(board, verify_only=True, progress_callback=progress_callback)
+        success, message = self.run_firmware_operation(
+            lambda: self.controller.update_firmware(board, verify_only=True, progress_callback=progress_callback))
 
         progress.close()
         QMessageBox.information(self, "Firmware Verify", message)
@@ -3772,6 +3792,7 @@ class MainWindow(TemplateBaseClass):
     def periodic_hardware_check(self):
         """Every ~10 s: set the fans from the temperatures, and re-center the LVDS capture phase of boards whose
         temperature has drifted since they were calibrated (the eye moves with temperature)."""
+        if self.firmware_operation_in_progress: return
         self.controller.update_fan()
         autocalibrating = getattr(self, 'autocalib_collector', None) is not None or any(self.state.triggerautocalibration)
         if not autocalibrating:
