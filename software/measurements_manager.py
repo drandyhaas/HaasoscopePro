@@ -113,6 +113,83 @@ class MeasurementsManager:
         board = self.state.activeboard
         return f"B{board}"
 
+    def math_channel_sources(self, math_name, _seen=None):
+        """The regular channels that math channel math_name is calculated from, those of its first input first.
+        A reference counts as the channel it was taken from, and another math channel by its own sources."""
+        math_window = getattr(self.main_window, 'math_window', None)
+        if math_window is None:
+            return []
+        if _seen is None:
+            _seen = set()
+        if math_name in _seen:
+            return []
+        _seen.add(math_name)
+        math_def = next((m for m in math_window.math_channels if m['name'] == math_name), None)
+        if math_def is None:
+            return []
+        inputs = [math_def['ch1']]
+        if math_window.is_two_channel_operation(math_def['operation']):
+            inputs.append(math_def.get('ch2'))
+        sources = []
+        for source in inputs:
+            if isinstance(source, str) and not source.startswith("Ref"):
+                sources.extend(self.math_channel_sources(source, _seen))
+                continue
+            try:  # a channel, or a reference taken from one ("Ref2")
+                sources.append(int(source[3:] if isinstance(source, str) else source))
+            except (TypeError, ValueError):
+                pass
+        return [c for c in sources if 0 <= c < len(self.state.VperD)]
+
+    # Math operations whose result is in the units of their inputs (volts, for channels), the others (Square, A*B,
+    # Integrate, custom ones...) giving something else
+    VOLTAGE_MATH_OPERATIONS = {'A-B', 'A+B', 'min(A,B)', 'max(A,B)', '-', '+', 'Invert', 'Abs', 'Envelope', 'Smooth',
+                               'Minimum', 'Maximum', 'AC Coupling', 'Time Shift', 'Low-pass', 'High-pass', 'Band-pass',
+                               'Band-stop'}
+
+    def math_channel_volts_per_div(self, math_name, _seen=None):
+        """The V/div that turns math channel math_name's values into volts: that of the channels it is calculated from,
+        if they all have the same one and every operation on the way keeps volts as volts. Otherwise (inputs at
+        different V/div, which two-channel math combines as divisions, or an operation like Square) None: its values
+        are then only meaningful in divisions."""
+        math_window = getattr(self.main_window, 'math_window', None)
+        if math_window is None:
+            return None
+        if _seen is None:
+            _seen = set()
+        if math_name in _seen:
+            return None
+        _seen.add(math_name)
+        math_def = next((m for m in math_window.math_channels if m['name'] == math_name), None)
+        if math_def is None or math_def['operation'] not in self.VOLTAGE_MATH_OPERATIONS:
+            return None
+        inputs = [math_def['ch1']]
+        if math_window.is_two_channel_operation(math_def['operation']):
+            inputs.append(math_def.get('ch2'))
+        scales = set()
+        for source in inputs:
+            if isinstance(source, str) and not source.startswith("Ref"):
+                scales.add(self.math_channel_volts_per_div(source, set(_seen)))
+                continue
+            try:  # a channel, or a reference taken from one ("Ref2")
+                index = int(source[3:] if isinstance(source, str) else source)
+            except (TypeError, ValueError):
+                index = -1
+            scales.add(self.state.VperD[index] if 0 <= index < len(self.state.VperD) else None)
+        return scales.pop() if len(scales) == 1 else None
+
+    def measured_channel_index(self, channel_key):
+        """The index of the regular channel whose board's settings (trigger edge and threshold) apply to the
+        measurements of channel_key: the channel itself ("B0 Ch1"), or for a math channel the channel its first input
+        comes from. None if there is none."""
+        if channel_key.startswith("Math"):
+            sources = self.math_channel_sources(channel_key)
+            return sources[0] if sources else None
+        if " " in channel_key:
+            parts = channel_key.split()
+            return int(parts[0][1:]) * self.state.num_chan_per_board + int(parts[1][2:])
+        return None
+
     def get_channel_color(self, channel_key):
         """Get the color for a given channel key.
 
@@ -188,40 +265,39 @@ class MeasurementsManager:
 
         # Special handling for Risetime/Falltime - determine based on edge direction
         if measurement_name in ["Risetime", "Risetime error"]:
-            # Check edge direction for the active board
-            if not channel_key.startswith("Math"):
-                parts = channel_key.split()
-                board = int(parts[0][1:])
-                is_falling = self.state.fallingedge[board]
-                if measurement_name == "Risetime":
-                    actual_name = "Falltime" if is_falling else "Risetime"
-                else:  # "Risetime error"
-                    actual_name = "Falltime error" if is_falling else "Risetime error"
-            else:
-                # For math channels, default to Risetime
-                actual_name = measurement_name
-            key = (actual_name, channel_key)
+            suffix = measurement_name[len("Risetime"):]  # "" or " error"
+            # It's named after the edge the measured channel's board triggers on (a math channel's: its source's)
+            measured_channel = self.measured_channel_index(channel_key)
+            if measured_channel is None:
+                measured_channel = self.state.activexychannel
+            edge_board = self.processor.trigger_edge_board(measured_channel // self.state.num_chan_per_board)
+            is_falling = self.state.fallingedge[edge_board]
+            key = (("Falltime" if is_falling else "Risetime") + suffix, channel_key)
+            # (when removing, remove it under either name: the edge may have changed since it was added)
+            keys_to_remove = [("Risetime" + suffix, channel_key), ("Falltime" + suffix, channel_key)]
         else:
             key = (measurement_name, channel_key)
+            keys_to_remove = [key]
 
         if checked:
             # Add measurement
             self.active_measurements[key] = True
         else:
-            # Remove measurement
-            if key in self.active_measurements:
-                del self.active_measurements[key]
-            # Also remove from items and history
-            if key in self.measurement_items:
-                # Find and remove the row by matching the widget
-                name_widget = self.measurement_items[key][0]  # Index 0 is the name widget
-                for row in range(self.measurement_model.rowCount()):
-                    if self.ui.tableView.indexWidget(self.measurement_model.index(row, 0)) == name_widget:
-                        self.measurement_model.removeRow(row)
-                        break
-                del self.measurement_items[key]
-            if key in self.measurement_history:
-                del self.measurement_history[key]
+            for key in keys_to_remove:
+                # Remove measurement
+                if key in self.active_measurements:
+                    del self.active_measurements[key]
+                # Also remove from items and history
+                if key in self.measurement_items:
+                    # Find and remove the row by matching the widget
+                    name_widget = self.measurement_items[key][0]  # Index 0 is the name widget
+                    for row in range(self.measurement_model.rowCount()):
+                        if self.ui.tableView.indexWidget(self.measurement_model.index(row, 0)) == name_widget:
+                            self.measurement_model.removeRow(row)
+                            break
+                    del self.measurement_items[key]
+                if key in self.measurement_history:
+                    del self.measurement_history[key]
 
     def toggle_board_measurement(self, measurement_name, checked):
         """Add or remove a board-level measurement (e.g., temperature) for the current board."""
@@ -634,6 +710,7 @@ class MeasurementsManager:
         # Cache to store calculated measurements per channel (to avoid recalculating)
         channel_measurements_cache = {}
         channel_fit_results_cache = {}
+        channel_voltage_unit_cache = {}
 
         # Process each active measurement
         for measurement_key in list(self.active_measurements.keys()):
@@ -701,20 +778,35 @@ class MeasurementsManager:
                                     for m in channel_measurement_types)
                 needs_freq = any(m in ["Freq", "Period"] for m in channel_measurement_types)
 
-                # For regular channels, pass channel_index; for math channels, use None (defaults to activexychannel)
-                measurement_channel_index = channel_index if not channel_key.startswith("Math") else None
+                # For regular channels, pass channel_index; for math channels, the channel they are calculated from
+                # (None, if there is none, defaults to activexychannel)
+                is_math = channel_key.startswith("Math")
+                measurement_channel_index = self.measured_channel_index(channel_key) if is_math else channel_index
+
+                # Voltages in mV, with the channel's V/div; a math channel's with its inputs', or in divisions if
+                # its values aren't volts at one V/div (see math_channel_volts_per_div)
+                voltage_scale, voltage_unit = None, "mV"
+                if is_math:
+                    volts_per_div = self.math_channel_volts_per_div(channel_key)
+                    if volts_per_div is not None:
+                        voltage_scale = 1000 * volts_per_div
+                    else:
+                        voltage_scale, voltage_unit = 1.0, "div"
 
                 measurements, fit_results = self.processor.calculate_measurements(
                     x_data, y_data, vline_val,
                     do_risetime_calc=needs_risetime,
                     use_edge_fit=self.ui.actionEdge_fit_method.isChecked(),
                     channel_index=measurement_channel_index,
-                    needs_freq=needs_freq
+                    needs_freq=needs_freq,
+                    edge_from_data=is_math,
+                    voltage_scale=voltage_scale
                 )
 
                 # Cache results for this channel
                 channel_measurements_cache[channel_key] = measurements
                 channel_fit_results_cache[channel_key] = fit_results
+                channel_voltage_unit_cache[channel_key] = voltage_unit
 
                 # Cache fit_results if this is a risetime/falltime measurement for the active channel
                 if needs_risetime and channel_key == current_channel_key and fit_results is not None:
@@ -723,18 +815,19 @@ class MeasurementsManager:
                 # Reuse cached measurements for this channel
                 measurements = channel_measurements_cache[channel_key]
                 fit_results = channel_fit_results_cache.get(channel_key)
+            voltage_unit = channel_voltage_unit_cache[channel_key]
 
             # Set the measurement value based on type
             if measurement_name == "Mean":
-                _set_measurement(measurement_key, measurements.get('Mean', 0), "mV")
+                _set_measurement(measurement_key, measurements.get('Mean', 0), voltage_unit)
             elif measurement_name == "RMS":
-                _set_measurement(measurement_key, measurements.get('RMS', 0), "mV")
+                _set_measurement(measurement_key, measurements.get('RMS', 0), voltage_unit)
             elif measurement_name == "Min":
-                _set_measurement(measurement_key, measurements.get('Min', 0), "mV")
+                _set_measurement(measurement_key, measurements.get('Min', 0), voltage_unit)
             elif measurement_name == "Max":
-                _set_measurement(measurement_key, measurements.get('Max', 0), "mV")
+                _set_measurement(measurement_key, measurements.get('Max', 0), voltage_unit)
             elif measurement_name == "Vpp":
-                _set_measurement(measurement_key, measurements.get('Vpp', 0), "mV")
+                _set_measurement(measurement_key, measurements.get('Vpp', 0), voltage_unit)
             elif measurement_name == "Freq":
                 freq = measurements.get('Freq', 0)
                 freq, unit = format_freq(freq, "Hz", False)
@@ -765,12 +858,20 @@ class MeasurementsManager:
                 pulse_width_ns = measurements.get('Pulse width', 0)
                 pulse_width, unit = format_period(pulse_width_ns, "s", False)
                 _set_measurement(measurement_key, pulse_width, unit)
-            elif measurement_name in ["Risetime", "Falltime"]:
-                val = measurements.get(measurement_name, 0)
-                if math.isfinite(val):
-                    _set_measurement(measurement_key, val, "ns")
-            elif measurement_name in ["Risetime error", "Falltime error"]:
-                val = measurements.get(measurement_name, 0)
+            elif measurement_name in ["Risetime", "Falltime", "Risetime error", "Falltime error"]:
+                # The result is named after the edge measured: the one the measured channel's board triggers on (for
+                # a math channel, the edge found). If that has changed since this was added, rename it to match.
+                suffix = " error" if measurement_name.endswith(" error") else ""
+                measured_name = next((name + suffix for name in ("Risetime", "Falltime")
+                                      if math.isfinite(measurements.get(name + suffix, math.nan))), None)
+                if measured_name is not None and measured_name != measurement_name:
+                    del self.active_measurements[measurement_key]
+                    measurement_key = (measured_name, channel_key)
+                    if measurement_key in self.active_measurements:
+                        continue  # (it's there under the new name too)
+                    self.active_measurements[measurement_key] = True
+                    measurement_name = measured_name
+                val = measurements.get(measurement_name, math.nan)
                 if math.isfinite(val):
                     _set_measurement(measurement_key, val, "ns")
 
@@ -781,6 +882,8 @@ class MeasurementsManager:
                 # Use cached fit_results if available (avoids recalculating)
                 if cached_active_channel_fit_results is not None:
                     self.plot_manager.update_risetime_fit_lines(cached_active_channel_fit_results)
+                elif current_channel_key.startswith("Math"):
+                    self.plot_manager.update_risetime_fit_lines(None)  # (not the active channel's fit)
                 else:
                     # If not cached, calculate now (shouldn't happen in normal operation)
                     x_data = self.plot_manager.lines[self.state.activexychannel].xData

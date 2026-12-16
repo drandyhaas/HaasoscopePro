@@ -1,12 +1,12 @@
 # data_processor.py
 
+import functools
 import numpy as np
 import struct
 import warnings
 import math
 from scipy.signal import butter, filtfilt, find_peaks
-from scipy.optimize import curve_fit
-from scipy.fft import fft, fftfreq
+from scipy.optimize import curve_fit, minimize_scalar
 
 
 # #############################################################################
@@ -25,31 +25,175 @@ def fit_rise(x: np.ndarray, top: float, left: float, slope: float, bot: float) -
     return val
 
 
+def level_crossings(y, level, hyst, rising=True):
+    """Returns the (fractional) sample positions where y crosses `level` going up (or down, if not rising), with
+    hysteresis, like a Schmitt trigger: a crossing counts only once y has gone from below level-hyst to above
+    level+hyst, so noise that wanders back and forth across `level` on a slow edge makes one crossing, not many.
+    Each crossing is placed midway between the first and the last time y passes `level` on its way through the band
+    (interpolating linearly between samples). Non-finite samples count as inside the band."""
+    y = np.asarray(y, dtype=float)
+    if not rising:
+        y, level = -y, -level
+    hyst = abs(hyst)
+    if len(y) < 2 or not np.isfinite(level) or not np.isfinite(hyst):
+        return np.empty(0)
+    with np.errstate(invalid='ignore'):
+        state = np.zeros(len(y), dtype=np.int8)  # -1 below the band, +1 above it, 0 inside
+        state[y < level - hyst] = -1
+        state[y > level + hyst] = 1
+        up = np.flatnonzero((y[:-1] <= level) & (y[1:] > level))  # each sample after which y passes `level` going up
+    outside = np.flatnonzero(state)
+    if outside.size < 2 or up.size == 0:
+        return np.empty(0)
+    s = state[outside]
+    k = np.flatnonzero((s[:-1] == -1) & (s[1:] == 1))
+    lo, hi = outside[k], outside[k + 1]  # last sample below the band, first one above it
+    first = np.searchsorted(up, lo, side='left')
+    last = np.searchsorted(up, hi, side='left') - 1
+    ok = (first <= last) & (first < up.size) & (last >= 0)  # y can only miss `level` in between by being NaN there
+    first, last = up[first[ok]], up[last[ok]]
+
+    def interpolate(j):
+        return j + (level - y[j]) / (y[j + 1] - y[j])
+
+    return 0.5 * (interpolate(first) + interpolate(last))
+
+
+def crossing_hysteresis(y, level, minimum=0.0):
+    """Half-width of a hysteresis band around `level` for counting y's crossings of it (see level_crossings): at least
+    `minimum`, 5% of y's swing and 4 sigma of its noise (estimated from the second differences, which a smooth signal
+    hardly has), but at most half the distance from `level` to y's extremes. 0 if y doesn't go to both sides of it."""
+    y = np.asarray(y, dtype=float)
+    finite = y[np.isfinite(y)]
+    if finite.size < 3:
+        return 0.0
+    y_min, y_max = np.min(finite), np.max(finite)
+    noise = np.median(np.abs(np.diff(finite, 2))) / 0.6745 / np.sqrt(6)
+    hyst = max(minimum, 0.05 * (y_max - y_min), 4 * noise)
+    hyst = min(hyst, 0.5 * min(y_max - level, level - y_min))
+    return float(hyst) if hyst > 0 else 0.0
+
+
+def _crossing_period(y, samples_per_period):
+    """Refines a period estimate (in samples) from the signal's own level crossings: smooths y a little, then fits a
+    line to the times of the successive crossings of its mid level (with hysteresis), separately for the rising and the
+    falling ones. Returns the period in samples, or None if there aren't two crossings in the same direction, or if their
+    spacing is irregular (noise, or a waveform that crosses its mid level more than twice a period)."""
+    # Averaging blocks of samples (64 a period: less work for long records), then a moving average over a 16th of a
+    # period, lowers the noise; it delays all the crossings alike
+    width = max(1, int(samples_per_period / 64))
+    if width > 1:
+        y = y[:len(y) // width * width].reshape(-1, width).mean(axis=1)
+    smooth = int(samples_per_period / width / 16)
+    if smooth > 1:
+        csum = np.concatenate(([0.0], np.cumsum(y)))
+        y = (csum[smooth:] - csum[:-smooth]) / smooth
+    lo, hi = np.min(y), np.max(y)
+    if not hi > lo:
+        return None
+    mid, hyst = (lo + hi) / 2, 0.15 * (hi - lo)
+    slopes, weights = [], []
+    for rising in (True, False):
+        t = level_crossings(y, mid, hyst, rising)
+        if len(t) < 2:
+            continue
+        gaps = np.diff(t)
+        median_gap = np.median(gaps)
+        if np.any(np.abs(gaps - median_gap) > 0.25 * median_gap):
+            return None  # a missed or extra crossing
+        n = np.arange(len(t))
+        slopes.append(np.polyfit(n, t, 1)[0])
+        weights.append(len(t) * (len(t) ** 2 - 1))  # the fitted slope's variance goes as 1/(n(n^2-1))
+    if not slopes:
+        return None
+    return float(np.average(slopes, weights=weights)) * width
+
+
+def _sine_fit_period(y, samples_per_period):
+    """For a record of only a period or two: the period (in samples) of the sine, plus offset, that fits y best (least
+    squares), searched for from half to twice samples_per_period. None if y isn't close to a sine (the fit leaves more
+    than 10% of its variance), as then the fit's frequency needn't be the waveform's."""
+    width = max(1, len(y) // 512)  # (averaging blocks of samples keeps this quick)
+    if width > 1:
+        y = y[:len(y) // width * width].reshape(-1, width).mean(axis=1)
+    t = np.arange(len(y)) - (len(y) - 1) / 2
+    total = np.sum((y - np.mean(y)) ** 2)
+    if not total > 0:
+        return None
+
+    def residual(log_period):
+        omega = 2 * np.pi / np.exp(log_period)
+        basis = np.column_stack((np.cos(omega * t), np.sin(omega * t), np.ones_like(t)))
+        coefficients = np.linalg.lstsq(basis, y, rcond=None)[0]
+        r = y - basis @ coefficients
+        return float(np.dot(r, r))
+
+    # A coarse scan first, as the residual can have more than one minimum over that range, then refine
+    guess = np.log(samples_per_period / width)
+    grid = guess + np.linspace(-np.log(2), np.log(2), 25)
+    best = int(np.argmin([residual(g) for g in grid]))
+    step = grid[1] - grid[0]
+    result = minimize_scalar(residual, bounds=(grid[best] - step, grid[best] + step), method='bounded',
+                             options={'xatol': 1e-7})
+    if not result.success or result.fun > 0.1 * total:
+        return None
+    return float(np.exp(result.x)) * width
+
+
+@functools.lru_cache(maxsize=8)
+def _hann_window(n):
+    window = np.hanning(n)  # (slow to compute for long records, and measured ones keep their length)
+    window.flags.writeable = False
+    return window
+
+
 def find_fundamental_frequency_scipy(signal: np.ndarray, sampling_rate: float) -> float:
-    """Finds the dominant frequency in a signal using FFT and SciPy's find_peaks."""
-    if len(signal) < 2 or sampling_rate <= 0:
+    """Finds the frequency (Hz) of the fundamental of a signal sampled at sampling_rate (Hz), or 0 if it can't.
+
+    The FFT (Hann window, after removing the DC level) finds the fundamental, as the lowest-frequency peak that is at
+    least a quarter of the highest one, and interpolates between the FFT bins around it. When the signal holds at least
+    one whole period, the spacing of its level crossings refines that (the FFT alone is biased when there are only
+    a few periods); with too few crossings for that, a sine fitted to the signal does, if it fits. The refined value is
+    used only if it agrees with the FFT's to within a bin."""
+    y = np.asarray(signal, dtype=float)
+    n = len(y)
+    if n < 4 or not sampling_rate > 0 or not np.all(np.isfinite(y)):
         return 0.0
-    n = len(signal)
-    fft_values = fft(signal)
-    frequencies = fftfreq(n, 1 / sampling_rate)
+    if np.ptp(y) <= 1e-12 * (1.0 + np.max(np.abs(y))):
+        return 0.0  # flat
 
-    positive_mask = frequencies > 0
-    if not np.any(positive_mask):
+    window = _hann_window(n)
+    y = y - np.dot(y, window) / np.sum(window)  # remove the DC level the window sees, so none leaks into the low bins
+    mags = np.abs(np.fft.rfft(y * window))
+    mags[0] = 0.0
+    # (a zero past the last bin lets find_peaks count a peak there; it never counts bin 0)
+    peaks, _ = find_peaks(np.append(mags, 0.0), height=np.max(mags) / 4)
+    if peaks.size == 0:
         return 0.0
-
-    positive_freqs = frequencies[positive_mask]
-    positive_mags = np.abs(fft_values[positive_mask])
-
-    if not positive_mags.any():
+    k = int(peaks[0])
+    # Interpolate the peak position between bins: for a Hann window, the ratio a of the larger neighbour to the peak
+    # bin puts a pure tone (2a - 1)/(a + 1) bins from the peak bin, towards that neighbour
+    left = mags[k - 1] if k >= 1 else 0.0
+    right = mags[k + 1] if k + 1 < len(mags) else 0.0
+    if right >= left:
+        a = right / mags[k]
+        delta = (2 * a - 1) / (a + 1)
+    else:
+        a = left / mags[k]
+        delta = -(2 * a - 1) / (a + 1)
+    bin_fft = k + float(np.clip(delta, -0.5, 0.5))
+    if bin_fft <= 0:
         return 0.0
+    freq = bin_fft * sampling_rate / n
 
-    # Find peaks that are at least 25% of the max peak height to filter noise
-    peak_indices, _ = find_peaks(positive_mags, height=np.max(positive_mags) / 4)
-    if not peak_indices.any():
-        return 0.0
-
-    # The fundamental is assumed to be the lowest-frequency, significant peak
-    return positive_freqs[peak_indices[0]]
+    samples_per_period = n / bin_fft
+    if 6 <= samples_per_period <= 2 * n:  # (with fewer samples per period, the FFT has plenty of periods to go on)
+        period = _crossing_period(y, samples_per_period)
+        if not period and bin_fft < 4:
+            period = _sine_fit_period(y, samples_per_period)  # (when there aren't two crossings the same way)
+        if period and abs(n / period - bin_fft) < 1.0:
+            freq = sampling_rate / period
+    return float(freq)
 
 
 def format_freq(freq_hz: float, suffix="Hz", dostr=True):
@@ -134,6 +278,61 @@ def find_crossing_distance(y_data, y_threshold, x_ref, x0=0.0, dx=1.0, rising=Tr
     closest_x_intersect = all_x_intersects[closest_idx]
 
     return closest_x_intersect - x_ref
+
+
+def pulse_stabilizer_level(y_data, trigger_idx, delta):
+    """
+    The level the pulse stabilizer aligns on: halfway between the bottom and the top of the (rising) edge at
+    trigger_idx. From there it looks forward for the top, until the data has come down by more than delta from it, and
+    back for the bottom, until the data has gone up by more than delta from it, so that noise on the edge doesn't stop
+    either search early.
+    """
+    edge_max = y_data[trigger_idx]
+    for i in range(trigger_idx, len(y_data)):
+        if y_data[i] > edge_max:
+            edge_max = y_data[i]
+        elif edge_max - y_data[i] > delta:
+            break
+    edge_min = y_data[trigger_idx]
+    for i in range(trigger_idx, -1, -1):
+        if y_data[i] < edge_min:
+            edge_min = y_data[i]
+        elif y_data[i] - edge_min > delta:
+            break
+    return (edge_min + edge_max) / 2.0
+
+
+def trigger_threshold(state, board_idx):
+    """
+    The level at which the firmware fires this board's edge trigger, in the units of the traces: a rising edge above
+    triggerlevel + triggerdelta, a falling edge below triggerlevel - triggerdelta. The firmware's thresholds are
+    16 * (setting - 128) + 8 ADC counts for the setting triggerlevel + 1 +- triggerdelta (thresh_from_setting in
+    command_processor.v), and the traces hold ADC counts * 16 * yscale.
+    """
+    delta = state.triggerdelta[board_idx]
+    setting = state.triggerlevel + 1 + (-delta if state.fallingedge[board_idx] else delta)
+    return (16 * (setting - 128) + 8) * 16 * state.yscale
+
+
+def lvds_coarse_words(state, board_idx):
+    """
+    The whole RAM words by which HardwareController.send_trigger_info moves an externally triggered board's trigger
+    position, to make up for the delay of the trigger reaching it over LVDS (lvdstrigdelay, in units of 8 samples at
+    the full rate, 2.5 ns). A word is a clock of samples, 40 samples at the full rate (times the downsample factor),
+    in either channel mode: in two-channel mode it holds 20 samples of each channel. The software makes up the rest
+    of the delay (DataProcessor._calculate_downsample_offset).
+    """
+    return int(8 * state.lvdstrigdelay[board_idx] / 40 / state.downsamplefactor)
+
+
+def interleaving_doubles_rate(state, board_idx):
+    """
+    Whether board_idx's oversampling pair is drawn interleaved at twice the sample rate. Only at the full rate: the
+    second board samples half a full-rate sample after the first, so when downsampling its samples are not half a
+    stored sample after the first board's, and the pair is drawn as the average of its two boards instead, at the
+    first board's rate (see PlotManager.update_plots).
+    """
+    return bool(state.dointerleaved[board_idx]) and state.downsamplefactor == 1
 
 
 # #############################################################################
@@ -252,15 +451,16 @@ class DataProcessor:
 
         if state.doexttrig[board_idx]:
             factor = 2 if state.dotwochannel[board_idx] else 1
-            offset -= int(state.toff[board_idx] / state.downsamplefactor / factor)
-
-            # Residual LVDS delay compensation (firmware does coarse correction in 40-sample chunks)
-            # Total correction needed (in full-rate ADC samples)
-            total_lvds_correction = 8 * state.lvdstrigdelay[board_idx] / state.downsamplefactor
-            # What firmware already applied (in full-rate ADC samples, accounting for quantization and two-channel mode)
-            fw_lvds_correction = 40 * factor * int(8 * state.lvdstrigdelay[board_idx] / 40 / state.downsamplefactor / factor)
-            # Software applies the fine residual (in per-channel samples for two-channel mode)
-            offset -= int((total_lvds_correction - fw_lvds_correction) / factor)
+            # The board's trigger time offset (toff, in samples at the full rate) and the part of its LVDS trigger delay
+            # (8 samples at the full rate per unit) that the firmware's whole words leave (lvds_coarse_words), in
+            # samples of the channel as stored: rounded once, to the nearest sample. (Each was rounded down before, so
+            # when downsampling the board sat up to two samples off. The firmware moves whole words in both channel
+            # modes: taking it as pairs of words in two-channel mode put such a board a word off when it moves an odd
+            # number.)
+            lvds_rest = (8 * state.lvdstrigdelay[board_idx]
+                         - 40 * state.downsamplefactor * lvds_coarse_words(state, board_idx))
+            ext_offset = (state.toff[board_idx] + int(lvds_rest)) / state.downsamplefactor / factor
+            offset -= math.floor(ext_offset + 0.5)
 
         return int(offset)
 
@@ -284,30 +484,38 @@ class DataProcessor:
                 xy_data_array[c2_idx][1] = filtfilt(fb, fa, xy_data_array[c2_idx][1])
 
     def _apply_board_stabilizer(self, board_idx, xy_data_array):
-        """Applies board-level trigger stabilization."""
+        """
+        Board-level trigger stabilizer: shifts this board's time axis so that the trigger edge crosses the trigger
+        threshold at the trigger line, where the firmware's trigger position alone puts it only to within a sample. A
+        self-triggering board finds the crossing nearest the line in its trigger channel; a board triggered by another
+        board takes that board's shift for this event (boards are processed self-triggering board first).
+        The shift is worked out afresh for every event, from the plain time axis: an event without a crossing near the
+        line, e.g. one the Auto mode forced, is drawn unshifted, not with the last event's shift.
+          s.totdistcorr[b]: the shift on board b's time axis now, in the axis' units (a two-channel board's axis is
+                            drawn doubled, so there it is half the shift in time)
+          s.distcorr[b]:    the shift in time this event (in the display's time units), or None
+        """
         s = self.state
-        if not s.trig_stabilizer_enabled: # or s.downsamplefactor>1: # disable at less zoom?
+        nchan = s.num_chan_per_board
+
+        # Undo the last event's shift
+        if s.totdistcorr[board_idx]:
+            for i in range(nchan):
+                xy_data_array[board_idx * nchan + i][0] += s.totdistcorr[board_idx]
+            s.totdistcorr[board_idx] = 0
+        s.distcorr[board_idx] = None
+        if not s.trig_stabilizer_enabled:
             return
+        axis_scale = 2 if s.dotwochannel[board_idx] else 1  # time per unit of this board's axis, in display units
 
         # Calculate vline_time - the position in the raw data where we expect the trigger crossing.
         # In two-channel mode, each hardware sample produces 20 array elements (not 40).
         samples_per_trigger = 2 * 10 if s.dotwochannel[board_idx] else 4 * 10
         vline_time = samples_per_trigger * (s.triggerpos + 1.0) * (s.downsamplefactor / s.nsunits / s.samplerate)
 
-        hline_pos = (s.triggerlevel - 127) * s.yscale * 256
-        # Include triggerdelta in the threshold (per-board setting)
-        hline_threshold = hline_pos + s.triggerdelta[board_idx] * s.yscale*256
-
-        # --- This is the Board-level alignment logic from the original drawchannels() ---
-        if abs(s.totdistcorr[board_idx]) > s.distcorrtol * s.downsamplefactor:
-            for i in range(s.num_chan_per_board):
-                xy_data_array[board_idx * s.num_chan_per_board + i][0] += s.totdistcorr[board_idx]
-            s.totdistcorr[board_idx] = 0
-            #print("board",board_idx,"totdistcorr cleared")
-
-        distcorrtemp = None
+        shift = None  # in time (display units)
         if s.doexttrig[board_idx]:
-            if s.noextboard != -1: distcorrtemp = s.distcorr[s.noextboard]
+            if s.noextboard != -1 and s.noextboard != board_idx: shift = s.distcorr[s.noextboard]
         else:
             triggering_chan_idx = board_idx * s.num_chan_per_board + s.triggerchan[board_idx]
             thed = xy_data_array[triggering_chan_idx]
@@ -321,24 +529,27 @@ class DataProcessor:
                 yc = thed[1][(thed[0] > vline_time - fitwidth) & (thed[0] < vline_time + fitwidth)]
 
                 # For falling edges, invert both the signal and the threshold
-                threshold_to_use = hline_threshold
+                threshold_to_use = trigger_threshold(s, board_idx)
                 if s.fallingedge[board_idx]:
                     yc = -yc
-                    threshold_to_use = -hline_threshold
+                    threshold_to_use = -threshold_to_use
 
                 if xc.size > 1:
                     distcorrtemp = find_crossing_distance(yc, threshold_to_use, vline_time, xc[0], xc[1] - xc[0])
-                    #print("board",board_idx,"distcorrtemp", distcorrtemp)
+                    # at most distcorrtol * downsamplefactor ns (in this board's axis units)
+                    if distcorrtemp is not None and abs(distcorrtemp) < s.distcorrtol * s.downsamplefactor / s.nsunits:
+                        shift = distcorrtemp * axis_scale
 
-        if distcorrtemp is not None and abs(distcorrtemp) < s.distcorrtol * s.downsamplefactor:
-            s.distcorr[board_idx] = distcorrtemp
-            for i in range(s.num_chan_per_board):
-                xy_data_array[board_idx * s.num_chan_per_board + i][0] -= s.distcorr[board_idx]
-            s.totdistcorr[board_idx] += s.distcorr[board_idx]
-            #print("board",board_idx,"totdistcorr", s.totdistcorr[board_idx])
+        if shift is not None:
+            s.distcorr[board_idx] = shift
+            s.totdistcorr[board_idx] = shift / axis_scale
+            for i in range(nchan):
+                xy_data_array[board_idx * nchan + i][0] -= s.totdistcorr[board_idx]
 
     def _calculate_pulse_width(self, x_data, y_data, vline, threshold):
-        """Calculate the width of the pulse nearest to the trigger point (vline).
+        """Calculate the width of the pulse nearest to the trigger point (vline): the time from the threshold crossing
+        nearest it to the next one (or the previous one, if there is no next one). The crossings are counted with
+        hysteresis (see level_crossings), so noise on an edge doesn't make a short pulse.
 
         Args:
             x_data: Time data
@@ -347,107 +558,58 @@ class DataProcessor:
             threshold: Signal threshold (typically 50% between min and max)
 
         Returns:
-            Pulse width in nanoseconds, or 0 if no pulse found
+            Pulse width in x units, or 0 if no pulse found
         """
-        if len(y_data) < 2:
+        y_data = np.asarray(y_data, dtype=float)
+        x_data = np.asarray(x_data, dtype=float)
+        if len(y_data) < 2 or len(x_data) != len(y_data):
             return 0.0
 
-        # Find all threshold crossings
-        crossings = np.where(np.diff(np.sign(y_data - threshold)))[0]
-
+        hyst = crossing_hysteresis(y_data, threshold)
+        if not hyst > 0:
+            return 0.0
+        # (with hysteresis, rising and falling crossings alternate)
+        crossings = np.sort(np.concatenate((level_crossings(y_data, threshold, hyst, rising=True),
+                                            level_crossings(y_data, threshold, hyst, rising=False))))
         if len(crossings) < 2:
             # Need at least 2 crossings for a pulse
             return 0.0
+        times = np.interp(crossings, np.arange(len(x_data)), x_data)
 
-        # Find the crossing closest to vline
-        closest_crossing_idx = np.argmin(np.abs(x_data[crossings] - vline))
-        crossing_pos = crossings[closest_crossing_idx]
-
-        # Determine if this is a rising or falling edge
-        is_rising = y_data[crossing_pos + 1] > y_data[crossing_pos]
-
-        # Find the next opposite-direction crossing
-        next_crossing_idx = None
-        for i in range(closest_crossing_idx + 1, len(crossings)):
-            next_pos = crossings[i]
-            next_is_rising = y_data[next_pos + 1] > y_data[next_pos]
-            if next_is_rising != is_rising:
-                next_crossing_idx = i
-                break
-
-        # If no opposite crossing found, try looking backwards
-        if next_crossing_idx is None:
-            for i in range(closest_crossing_idx - 1, -1, -1):
-                prev_pos = crossings[i]
-                prev_is_rising = y_data[prev_pos + 1] > y_data[prev_pos]
-                if prev_is_rising != is_rising:
-                    next_crossing_idx = i
-                    break
-
-        if next_crossing_idx is None:
-            # No opposite crossing found
-            return 0.0
-
-        # Interpolate to find exact crossing times
-        def interpolate_crossing(idx):
-            y1 = y_data[crossings[idx]]
-            y2 = y_data[crossings[idx] + 1]
-            x1 = x_data[crossings[idx]]
-            x2 = x_data[crossings[idx] + 1]
-            # Linear interpolation: x = x1 + (threshold - y1) / (y2 - y1) * (x2 - x1)
-            if abs(y2 - y1) > 1e-10:
-                fraction = (threshold - y1) / (y2 - y1)
-                return x1 + fraction * (x2 - x1)
-            else:
-                return x1
-
-        crossing_time = interpolate_crossing(closest_crossing_idx)
-        next_crossing_time = interpolate_crossing(next_crossing_idx)
-
-        # Calculate pulse width in nanoseconds
-        pulse_width_ns = abs(next_crossing_time - crossing_time)
-
-        return pulse_width_ns
+        # The crossing closest to vline, and the next (else the previous) one, which goes the other way
+        nearest = int(np.argmin(np.abs(times - vline)))
+        other = nearest + 1 if nearest + 1 < len(times) else nearest - 1
+        return float(abs(times[other] - times[nearest]))
 
     def _calculate_period_trig_crossings(self, x_data, y_data, channel_index):
-        """Calculate period by averaging time between same-direction trigger threshold crossings."""
-        if len(y_data) < 2:
+        """Calculate the period (in x units) as the average time between the crossings of the trigger threshold in the
+        trigger's direction. Like the trigger, a crossing counts only after the signal has been back past a hysteresis
+        band around the threshold, so noise on a slow edge doesn't add crossings."""
+        y_data = np.asarray(y_data, dtype=float)
+        x_data = np.asarray(x_data, dtype=float)
+        if len(y_data) < 2 or len(x_data) != len(y_data):
             return 0.0
 
         state = self.state
         board_idx = channel_index // state.num_chan_per_board
 
         # Get trigger threshold in y_data units (same formula as _apply_board_stabilizer)
-        hline_pos = (state.triggerlevel - 127) * state.yscale * 256
-        hline_threshold = hline_pos + state.triggerdelta[board_idx] * state.yscale * 256
+        level_step = state.yscale * 256  # one step of the trigger level, in divisions
+        hline_pos = (state.triggerlevel - 127) * level_step
+        hline_threshold = hline_pos + state.triggerdelta[board_idx] * level_step
 
-        # Find all threshold crossings
-        crossings_idx = np.where(np.diff(np.sign(y_data - hline_threshold)))[0]
-        if len(crossings_idx) < 2:
+        # Hysteresis: at least the trigger's own (it arms delta steps on the other side of the level)
+        hyst = crossing_hysteresis(y_data, hline_threshold, state.triggerdelta[board_idx] * level_step)
+        if not hyst > 0:
+            return 0.0  # the signal doesn't cross the threshold
+
+        crossings = level_crossings(y_data, hline_threshold, hyst, rising=not state.fallingedge[board_idx])
+        if len(crossings) < 2:
             return 0.0
 
-        # Filter to same-direction crossings matching the trigger edge setting
-        matching_crossings = []
-        for idx in crossings_idx:
-            if idx + 1 < len(y_data):
-                is_rising = y_data[idx + 1] > y_data[idx]
-                if (not state.fallingedge[board_idx] and is_rising) or \
-                   (state.fallingedge[board_idx] and not is_rising):
-                    # Interpolate exact crossing time
-                    y1, y2 = y_data[idx], y_data[idx + 1]
-                    x1, x2 = x_data[idx], x_data[idx + 1]
-                    if abs(y2 - y1) > 1e-10:
-                        frac = (hline_threshold - y1) / (y2 - y1)
-                        matching_crossings.append(x1 + frac * (x2 - x1))
-                    else:
-                        matching_crossings.append(x1)
-
-        if len(matching_crossings) < 2:
-            return 0.0
-
-        # Average time between consecutive same-direction crossings = period in ns
-        periods = np.diff(matching_crossings)
-        return float(np.mean(periods))
+        # Average time between consecutive same-direction crossings = period
+        crossing_x = np.interp(crossings, np.arange(len(x_data)), x_data)
+        return float((crossing_x[-1] - crossing_x[0]) / (len(crossing_x) - 1))
 
     def calculate_fft(self, y_data, board_idx):
         """Calculates the FFT for a given channel's y-data."""
@@ -456,7 +618,7 @@ class DataProcessor:
         k = np.arange(n)
 
         uspersample = self.state.downsamplefactor / self.state.samplerate / 1000.
-        if self.state.dointerleaved[board_idx]:
+        if interleaving_doubles_rate(self.state, board_idx):
             uspersample /= 2
         elif self.state.dotwochannel[board_idx]:
             uspersample *= 2
@@ -465,16 +627,20 @@ class DataProcessor:
         window = np.hanning(n)
         windowed_data = y_data * window
 
-        # Compensate for window's amplitude reduction (Hann window reduces amplitude by ~0.5)
+        # Scale to the peak amplitude of each sine component, in the units of y_data (divisions): x2 to make up for the
+        # Hann window's average of 0.5, and x2 because only the positive frequencies are kept (a sine's amplitude is
+        # split equally between +f and -f)
         window_correction = 2.0
+        one_sided = 2.0
 
         freq = (k / uspersample)[list(range(n // 2))] / n
-        Y = np.fft.fft(windowed_data)[list(range(n // 2))] / n * window_correction
+        Y = np.fft.fft(windowed_data)[list(range(n // 2))] / n * window_correction * one_sided
         Y[0] = 1e-3  # Suppress DC for plotting
 
         return freq, abs(Y)
 
-    def calculate_measurements(self, x_data, y_data, vline, do_risetime_calc=False, use_edge_fit=True, channel_index=None, needs_freq=True):
+    def calculate_measurements(self, x_data, y_data, vline, do_risetime_calc=False, use_edge_fit=True, channel_index=None,
+                               needs_freq=True, edge_from_data=False, voltage_scale=None):
         """Calculates all requested measurements and returns fit results if requested.
 
         Args:
@@ -484,8 +650,15 @@ class DataProcessor:
             do_risetime_calc: Whether to calculate rise time
             use_edge_fit: If True, use edge-based fitting (works for any signal).
                          If False, use piecewise fitting (works for square waves).
-            channel_index: Index of the channel being measured (if None, uses activexychannel)
+            channel_index: Index of the channel being measured (if None, uses activexychannel); for a math channel, the
+                         channel it is calculated from. Its board's trigger edge and threshold are used (those of
+                         the board that triggers it, if it's triggered by another board).
             needs_freq: Whether to calculate frequency (expensive FFT operation). Defaults to True for backward compatibility.
+            edge_from_data: For a math channel: find the rise/fall time's edge where the signal crosses its own mid level
+                         nearest the trigger point, rather than the trigger threshold, in whichever direction it goes.
+                         The result is called "Risetime" or "Falltime" after the direction of the edge measured.
+            voltage_scale: What to multiply y_data by for Mean, RMS, Max, Min and Vpp; by default 1000 times the
+                         channel's V/div, for mV. (A math channel's scale depends on its inputs and operation.)
         """
         if len(y_data) < 2: return {}, None
         state = self.state
@@ -494,7 +667,8 @@ class DataProcessor:
         if channel_index is None:
             channel_index = state.activexychannel
 
-        VperD = state.VperD[channel_index]
+        if voltage_scale is None:
+            voltage_scale = 1000 * state.VperD[channel_index]
         board_index = channel_index // state.num_chan_per_board
 
         # Calculate min/max once to avoid redundant computation
@@ -502,21 +676,29 @@ class DataProcessor:
         y_max = np.max(y_data)
 
         measurements = {
-            "Mean": 1000 * VperD * np.mean(y_data),
-            "RMS": 1000 * VperD * np.std(y_data),
-            "Max": 1000 * VperD * y_max,
-            "Min": 1000 * VperD * y_min,
-            "Vpp": 1000 * VperD * (y_max - y_min)
+            "Mean": voltage_scale * np.mean(y_data),
+            "RMS": voltage_scale * np.std(y_data),
+            "Max": voltage_scale * y_max,
+            "Min": voltage_scale * y_min,
+            "Vpp": voltage_scale * (y_max - y_min)
         }
 
         # Only calculate frequency if needed (expensive FFT operation)
         if needs_freq:
-            sampling_rate = (state.samplerate * 1e9) / state.downsamplefactor
-            if state.dotwochannel[board_index]: sampling_rate /= 2
-            # Account for interleaved mode - doubles the sample rate
-            if state.dointerleaved[board_index]: sampling_rate *= 2
-            # Account for resampling - if resampling is applied, it increases sample density and effective sampling rate
-            if state.doresamp[channel_index] > 1: sampling_rate *= state.doresamp[channel_index]
+            # The sample rate of the data as it is plotted, from its time axis: that takes in the board's mode, the
+            # resampling, and for a math channel those of the channel it comes from
+            sampling_rate = 0.0
+            if len(x_data) == len(y_data):
+                dx = (x_data[-1] - x_data[0]) / (len(x_data) - 1)
+                if np.isfinite(dx) and dx > 0:
+                    sampling_rate = 1e9 / (dx * state.nsunits)
+            if not sampling_rate > 0:
+                sampling_rate = (state.samplerate * 1e9) / state.downsamplefactor
+                if state.dotwochannel[board_index]: sampling_rate /= 2
+                # Account for interleaved mode - doubles the sample rate
+                if interleaving_doubles_rate(state, board_index): sampling_rate *= 2
+                # Account for resampling - if resampling is applied, it increases sample density and effective sampling rate
+                if state.doresamp[channel_index] > 1: sampling_rate *= state.doresamp[channel_index]
             found_freq = find_fundamental_frequency_scipy(y_data, sampling_rate)
             measurements["Freq"] = found_freq
         else:
@@ -545,70 +727,40 @@ class DataProcessor:
             if use_edge_fit:
                 # New edge-based approach: find steep slope near trigger
                 measurements, fit_results = self._calculate_risetime_edge(
-                    x_data, y_data, vline, measurements
+                    x_data, y_data, vline, measurements, self.trigger_edge_board(board_index), edge_from_data
                 )
             else:
                 # Original piecewise approach for square waves
                 measurements, fit_results = self._calculate_risetime_piecewise(
-                    x_data, y_data, vline, measurements
+                    x_data, y_data, vline, measurements, self.trigger_edge_board(board_index), edge_from_data
                 )
 
         return measurements, fit_results
 
-    def _calculate_risetime_edge(self, x_data, y_data, vline, measurements):
-        """Calculate rise time by fitting a line to the steepest edge near the trigger point."""
-        state = self.state
-        fitwidth = (state.max_x - state.min_x) * state.fitwidthfraction
+    def trigger_edge_board(self, board_idx):
+        """The board whose trigger edge (and threshold) timed board board_idx's events: the board itself, or the board
+        that triggered it if it is triggered by another board."""
+        s = self.state
+        if s.doexttrig[board_idx] and 0 <= s.noextboard < s.num_board:
+            return s.noextboard
+        return board_idx
 
-        # Use "Falltime" for falling edges, "Risetime" for rising edges
-        time_label = "Falltime" if state.fallingedge[state.activeboard] else "Risetime"
-        error_label = f"{time_label} error"
+    @staticmethod
+    def _set_risetime_nan(measurements, rising):
+        time_label = "Risetime" if rising else "Falltime"
+        measurements[time_label] = math.nan
+        measurements[f"{time_label} error"] = math.nan
+        return measurements, None
 
-        # Get data around trigger point
-        xc = x_data[(x_data > vline - fitwidth) & (x_data < vline + fitwidth)]
-        yc = y_data[(x_data > vline - fitwidth) & (x_data < vline + fitwidth)]
-
-        if xc.size < 5:
-            measurements[time_label] = math.nan
-            measurements[error_label] = math.nan
-            return measurements, None
-
-        # Calculate signal min and max for edge validation using the FULL selected data
-        y_min = np.min(yc)
-        y_max = np.max(yc)
-        y_20_threshold = y_min + 0.2 * (y_max - y_min)
-        y_80_threshold = y_min + 0.8 * (y_max - y_min)
-
-        # Get the trigger threshold for filtering (use active board's triggerdelta)
-        hline_pos = (state.triggerlevel - 127) * state.yscale * 256
-        hline_threshold = hline_pos + state.triggerdelta[state.activeboard] * state.yscale * 256
-
-        # Find where the signal crosses the trigger threshold
-        # This narrows our search significantly
-        crossings = np.where(np.diff(np.sign(yc - hline_threshold)))[0]
-
-        if len(crossings) == 0:
-            # No crossing found, return NaN
-            measurements[time_label] = math.nan
-            measurements[error_label] = math.nan
-            return measurements, None
-
-        # Find crossing closest to vline
-        vline_idx = np.argmin(np.abs(xc - vline))
-        closest_crossing_idx = crossings[np.argmin(np.abs(crossings - vline_idx))]
-
-        # Define search region: scale with data size for faster signals
-        # Use 10% of data or at least 5 samples, whichever is larger
-        search_range = max(5, xc.size // 10)
-        search_start = max(0, closest_crossing_idx - search_range)
-        search_end = min(len(xc), closest_crossing_idx + search_range)
-
+    @staticmethod
+    def _find_steepest_edge(xc, yc, search_start, search_end, y_20_threshold, y_80_threshold, rising):
+        """Returns the 20%-80% part (x, y) of the steepest rising (or falling) edge that overlaps the search region,
+        or None if there is none."""
         # Find the steepest section that extends from at least 20% to at least 80%
         # Use variable window sizes to handle both fast and slow signals
         max_slope = 0
         best_x_fit = None
         best_y_fit = None
-        found_valid_edge = False
 
         # Try multiple window sizes from small to large
         # For very fast signals, allow smaller minimum windows
@@ -670,32 +822,80 @@ class DataProcessor:
                         coeffs = np.polyfit(x_fit_candidate, y_fit_candidate, 1)
                         slope = coeffs[0]
 
-                        # For rising trigger, find the largest positive slope
-                        # For falling trigger, find the most negative (smallest) slope
-                        if state.fallingedge[state.activeboard]:
-                            # Falling edge: look for most negative slope
-                            if max_slope == 0 or slope < max_slope:
-                                max_slope = slope
-                                best_x_fit = x_fit_candidate
-                                best_y_fit = y_fit_candidate
-                                found_valid_edge = True
-                        else:
-                            # Rising edge: look for most positive slope
-                            if slope > max_slope:
-                                max_slope = slope
-                                best_x_fit = x_fit_candidate
-                                best_y_fit = y_fit_candidate
-                                found_valid_edge = True
+                        # For a rising edge, find the largest positive slope;
+                        # for a falling edge, the most negative one
+                        if (slope > max_slope) if rising else (slope < max_slope):
+                            max_slope = slope
+                            best_x_fit = x_fit_candidate
+                            best_y_fit = y_fit_candidate
+
+        if best_x_fit is None:
+            return None
+        return best_x_fit, best_y_fit
+
+    def _calculate_risetime_edge(self, x_data, y_data, vline, measurements, board_idx, edge_from_data=False):
+        """Calculate rise time by fitting a line to the steepest edge near the trigger point, in the direction board
+        board_idx triggers on (the measured channel's board, or the board that triggers it)."""
+        state = self.state
+        fitwidth = (state.max_x - state.min_x) * state.fitwidthfraction
+        trigger_rising = not state.fallingedge[board_idx]
+
+        # Get data around trigger point
+        xc = x_data[(x_data > vline - fitwidth) & (x_data < vline + fitwidth)]
+        yc = y_data[(x_data > vline - fitwidth) & (x_data < vline + fitwidth)]
+
+        if xc.size < 5:
+            return self._set_risetime_nan(measurements, trigger_rising)
+
+        # Calculate signal min and max for edge validation using the FULL selected data
+        y_min = np.min(yc)
+        y_max = np.max(yc)
+        y_20_threshold = y_min + 0.2 * (y_max - y_min)
+        y_80_threshold = y_min + 0.8 * (y_max - y_min)
+
+        if edge_from_data:
+            # A math channel: the trigger threshold isn't in its units, so look for the edge at its own mid level
+            hline_threshold = (y_min + y_max) / 2
+        else:
+            # Get the trigger threshold for filtering (use that board's triggerdelta)
+            hline_pos = (state.triggerlevel - 127) * state.yscale * 256
+            hline_threshold = hline_pos + state.triggerdelta[board_idx] * state.yscale * 256
+
+        # Find where the signal crosses the trigger threshold
+        # This narrows our search significantly
+        crossings = np.where(np.diff(np.sign(yc - hline_threshold)))[0]
+
+        if len(crossings) == 0:
+            # No crossing found, return NaN
+            return self._set_risetime_nan(measurements, trigger_rising)
+
+        # Find crossing closest to vline
+        vline_idx = np.argmin(np.abs(xc - vline))
+        closest_crossing_idx = crossings[np.argmin(np.abs(crossings - vline_idx))]
+
+        # Define search region: scale with data size for faster signals
+        # Use 10% of data or at least 5 samples, whichever is larger
+        search_range = max(5, xc.size // 10)
+        search_start = max(0, closest_crossing_idx - search_range)
+        search_end = min(len(xc), closest_crossing_idx + search_range)
+
+        rising = trigger_rising
+        if edge_from_data:
+            # (and it may be inverted, so take the direction that edge goes in)
+            rising = bool(np.mean(yc[closest_crossing_idx + 1:search_end]) >
+                          np.mean(yc[search_start:closest_crossing_idx + 1]))
+        edge = self._find_steepest_edge(xc, yc, search_start, search_end, y_20_threshold, y_80_threshold, rising)
 
         # If no valid edge found, return NaN
-        if not found_valid_edge:
-            measurements[time_label] = math.nan
-            measurements[error_label] = math.nan
-            return measurements, None
+        if edge is None:
+            return self._set_risetime_nan(measurements, rising)
+
+        # Use "Falltime" for falling edges, "Risetime" for rising edges
+        time_label = "Risetime" if rising else "Falltime"
+        error_label = f"{time_label} error"
 
         # Use the best fit data found
-        x_fit = best_x_fit
-        y_fit = best_y_fit
+        x_fit, y_fit = edge
 
         try:
             # Linear fit: y = mx + b
@@ -753,26 +953,31 @@ class DataProcessor:
 
         return measurements, fit_results
 
-    def _calculate_risetime_piecewise(self, x_data, y_data, vline, measurements):
-        """Calculate rise time using the original piecewise function approach (for square waves)."""
+    def _calculate_risetime_piecewise(self, x_data, y_data, vline, measurements, board_idx, edge_from_data=False):
+        """Calculate rise time using the original piecewise function approach (for square waves), for an edge in the
+        direction board board_idx triggers on (the measured channel's board, or the board that triggers it)."""
         state = self.state
-
-        # Use "Falltime" for falling edges, "Risetime" for rising edges
-        time_label = "Falltime" if state.fallingedge[state.activeboard] else "Risetime"
-        error_label = f"{time_label} error"
+        falling = bool(state.fallingedge[board_idx])
 
         fitwidth = (state.max_x - state.min_x) * state.fitwidthfraction
         xc = x_data[(x_data > vline - fitwidth) & (x_data < vline + fitwidth)]
         yc = y_data[(x_data > vline - fitwidth) & (x_data < vline + fitwidth)]
 
         if xc.size < 10:
-            measurements[time_label] = math.nan
-            measurements[error_label] = math.nan
-            return measurements, None
+            return self._set_risetime_nan(measurements, not falling)
+
+        if edge_from_data:
+            # A math channel may be inverted: take the direction of the step in the fit window
+            quarter = xc.size // 4
+            falling = bool(np.mean(yc[-quarter:]) < np.mean(yc[:quarter]))
+
+        # Use "Falltime" for falling edges, "Risetime" for rising edges
+        time_label = "Falltime" if falling else "Risetime"
+        error_label = f"{time_label} error"
 
         # initial guess
         p0 = [np.max(yc), xc[xc.size // 2], 2 * state.nsunits, np.min(yc)]
-        if state.fallingedge[state.activeboard]: p0[2] *= -1
+        if falling: p0[2] *= -1
 
         with warnings.catch_warnings():
             try:
@@ -783,7 +988,7 @@ class DataProcessor:
 
                 top, slope, bot = popt[0], popt[2], popt[3]
                 risetime = state.nsunits * 0.6 * abs(top - bot) / slope
-                if state.fallingedge[state.activeboard]: risetime *= -1 # since we call it "Falltime" now in the label
+                if falling: risetime *= -1 # since we call it "Falltime" now in the label
                 risetimeerr = state.nsunits * 0.6 * 4 * abs(top - bot) * perr[2] / (slope * slope)
 
                 measurements[time_label] = risetime
