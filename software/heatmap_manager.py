@@ -28,8 +28,7 @@ class HeatmapManager:
         self.persist_heatmap_items = {}  # Dictionary: {channel_index: ImageItem}
         self.persist_heatmap_ranges = {}  # Dictionary: {channel_index: ((x_min, x_max), (y_min, y_max))}
         self.persist_heatmap_zoom = {}  # Dictionary: {channel_index: last zoom level when heatmap was created}
-        self.persist_heatmap_yscale = {}  # Dictionary: {channel_index: last yscale when heatmap was created}
-        self.persist_heatmap_offset = {}  # Dictionary: {channel_index: last offset when heatmap was created}
+        self.persist_heatmap_scaling = {}  # Dictionary: {channel_index: (V/div, offset) when heatmap was created}
 
         # Bin configuration - reduced by 2x for better performance
         self.heatmap_bins_y = 500   # Number of bins in y-direction (voltage)
@@ -45,6 +44,10 @@ class HeatmapManager:
         """
         return self._base_heatmap_bins_x
 
+    def _display_scaling(self, line_idx):
+        """What maps a channel's signal to divisions on the plot: its V/div (gain, probe, impedance) and offset."""
+        return self.state.VperD[line_idx], self.state.offset[line_idx]
+
     def _init_heatmap_for_channel(self, line_idx):
         """Initialize heatmap data structures for a channel."""
         if line_idx in self.persist_heatmap_data:
@@ -57,8 +60,7 @@ class HeatmapManager:
 
         # Store the current zoom level and gain/offset
         self.persist_heatmap_zoom[line_idx] = self.state.downsamplezoom
-        self.persist_heatmap_yscale[line_idx] = self.state.yscale
-        self.persist_heatmap_offset[line_idx] = self.state.offset
+        self.persist_heatmap_scaling[line_idx] = self._display_scaling(line_idx)
 
         # Use view range for x (time) and state range for y (voltage)
         # This gives high resolution in the visible area when zoomed
@@ -204,7 +206,7 @@ class HeatmapManager:
 
     def check_gain_offset_changed(self, line_idx):
         """
-        Check if gain (yscale) or offset has changed since heatmap was created.
+        Check if the channel's gain (V/div) or offset has changed since heatmap was created.
 
         Args:
             line_idx: Channel index
@@ -212,13 +214,10 @@ class HeatmapManager:
         Returns:
             True if gain or offset changed, False otherwise
         """
-        if line_idx not in self.persist_heatmap_yscale or line_idx not in self.persist_heatmap_offset:
+        if line_idx not in self.persist_heatmap_scaling:
             return False
 
-        yscale_changed = self.persist_heatmap_yscale[line_idx] != self.state.yscale
-        offset_changed = self.persist_heatmap_offset[line_idx] != self.state.offset
-
-        return yscale_changed or offset_changed
+        return self.persist_heatmap_scaling[line_idx] != self._display_scaling(line_idx)
 
     def clear_for_settings_change(self, line_idx):
         """
@@ -246,11 +245,8 @@ class HeatmapManager:
         if line_idx in self.persist_heatmap_zoom:
             del self.persist_heatmap_zoom[line_idx]
 
-        if line_idx in self.persist_heatmap_yscale:
-            del self.persist_heatmap_yscale[line_idx]
-
-        if line_idx in self.persist_heatmap_offset:
-            del self.persist_heatmap_offset[line_idx]
+        if line_idx in self.persist_heatmap_scaling:
+            del self.persist_heatmap_scaling[line_idx]
 
         # Force a plot update
         self.plot.update()
@@ -283,11 +279,8 @@ class HeatmapManager:
         if line_idx in self.persist_heatmap_zoom:
             del self.persist_heatmap_zoom[line_idx]
 
-        if line_idx in self.persist_heatmap_yscale:
-            del self.persist_heatmap_yscale[line_idx]
-
-        if line_idx in self.persist_heatmap_offset:
-            del self.persist_heatmap_offset[line_idx]
+        if line_idx in self.persist_heatmap_scaling:
+            del self.persist_heatmap_scaling[line_idx]
 
         # Force a plot update to ensure the old item is removed
         self.plot.update()
@@ -465,8 +458,7 @@ class HeatmapManager:
 
         # Update stored zoom level and gain/offset
         self.persist_heatmap_zoom[line_idx] = self.state.downsamplezoom
-        self.persist_heatmap_yscale[line_idx] = self.state.yscale
-        self.persist_heatmap_offset[line_idx] = self.state.offset
+        self.persist_heatmap_scaling[line_idx] = self._display_scaling(line_idx)
 
         if not persist_lines or len(persist_lines) == 0:
             self.update_image(line_idx)
@@ -537,8 +529,5 @@ class HeatmapManager:
         if line_idx in self.persist_heatmap_zoom:
             del self.persist_heatmap_zoom[line_idx]
 
-        if line_idx in self.persist_heatmap_yscale:
-            del self.persist_heatmap_yscale[line_idx]
-
-        if line_idx in self.persist_heatmap_offset:
-            del self.persist_heatmap_offset[line_idx]
+        if line_idx in self.persist_heatmap_scaling:
+            del self.persist_heatmap_scaling[line_idx]
