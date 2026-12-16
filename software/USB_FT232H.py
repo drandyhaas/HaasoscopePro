@@ -6,7 +6,7 @@ try:
     import ftd2xx
 
     FTD2XX_IMPORTED = True
-except ImportError:
+except (ImportError, OSError):  # (OSError: the package is there but the FTDI D2XX driver library isn't)
     ftd2xx = None
     FTD2XX_IMPORTED = False
 
