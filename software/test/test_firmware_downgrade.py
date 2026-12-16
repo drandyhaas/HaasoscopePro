@@ -82,8 +82,9 @@ def child(scenario, port):
         check("the program stops after the offer", True)
     bundled = mw.ScopeState(1, 2).firmware_in_software
     offer = shown[-1] if shown else None
+    # (by its text: on macOS a message box has no window title)
     check("offered once, for the board with the newer firmware",
-          len(shown) == 1 and offer[0] == "Newer Firmware" and f"Board 0: firmware {bundled + 1}" in offer[1], shown)
+          len(shown) == 1 and "newer firmware" in offer[1] and f"Board 0: firmware {bundled + 1}" in offer[1], shown)
     check("no 'Board Setup Failed' message", not any(m[0] == "CRITICAL" for m in messages), messages)
     if scenario in ("install", "quit"):
         check("complete setup: offered the newer software, the downgrade, or quit",
