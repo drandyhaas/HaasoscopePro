@@ -501,13 +501,12 @@ class PlotManager(pg.QtCore.QObject):
             else:
                 xdata_noresamp, ydata_noresamp = None, None
 
-            # Apply extra trig stabilizer correction to non-secondary boards
+            # Apply the extra trig stabilizer correction: the same shift for every board, so that they stay aligned
+            # with each other (also the two boards of an oversampling pair drawn side by side)
             if extra_trig_correction is not None:
-                is_oversample_secondary = s.dooversample[board_idx] and board_idx % 2 == 1
-                if not is_oversample_secondary:
-                    xdatanew = xdatanew - extra_trig_correction
-                    if xdata_noresamp is not None:
-                        xdata_noresamp = xdata_noresamp - extra_trig_correction
+                xdatanew = xdatanew - extra_trig_correction
+                if xdata_noresamp is not None:
+                    xdata_noresamp = xdata_noresamp - extra_trig_correction
 
             # Apply per-channel time skew offset
             time_skew_offset = s.time_skew[li] / s.nsunits  # Convert ns to current time units

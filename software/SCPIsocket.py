@@ -80,9 +80,8 @@ class DataSocket:
         offset = 0.0
         # Where the trigger stabilizers put the samples, as drawn: the board stabilizer's shift in time (twice the shift
         # on a two-channel board's axis, which is drawn doubled), and the extra stabilizer's, which shifts every board
-        # but an oversampling secondary (see PlotManager.update_plots)
-        shift = s.totdistcorr[board] * (2 if s.dotwochannel[board] else 1)
-        if not (s.dooversample[board] and board % 2 == 1): shift += s.extra_trig_correction
+        # (see PlotManager.update_plots)
+        shift = s.totdistcorr[board] * (2 if s.dotwochannel[board] else 1) + s.extra_trig_correction
         trigphase = -shift * 1e6 * s.nsunits  # convert to fs
 
         res = bytearray([chan_index])
