@@ -55,7 +55,7 @@ module command_processor (
    output reg        flash_rden,
    output reg        flash_read,
    output reg        flash_write,
-   output reg        flash_reset,
+   output wire       flash_reset,
    input             flash_busy,
    input             flash_data_valid,
    input [7:0]       flash_dataout,
@@ -140,6 +140,15 @@ integer     watchdog_timer = 0; // counts up to WATCHDOG_LIMIT
 parameter   WATCHDOG_LIMIT = 500_000_000; // 10 seconds at 50 MHz
 parameter   RX_TIMEOUT = 25_000_000; // 0.5 seconds at 50 MHz: drop a partly received command if the rest never comes
 integer     rx_idle_timer = 0; // clocks since the last byte of a partly received command
+// Safeguards, so that a board stays reachable over USB and a failed firmware upload can be retried:
+parameter   FLASH_TIMEOUT = 100_000_000; // 2 s at 50 MHz: a flash command waiting this long for the flash controller is
+                                         // aborted with an error reply (0xEE0000EE), and the flash controller is reset
+parameter   [31:0] IDLE_LIMIT = 32'd3_000_000_000; // 60 s at 50 MHz without a command: reset the command handler and
+                                         // the flash controller (the software sends commands every ~10 s while running)
+integer     flash_timer = 0;             // clocks the current flash command has been waiting
+reg [31:0]  idle_timer = 0;              // clocks since the last command
+reg [6:0]   flash_reset_hold = 0;        // >0: flash controller held in reset
+reg [7:0]   flash_timeout_count = 0, idle_reset_count = 0; // (read with command 2, 23)
 reg [ 3:0]  rx_counter = 0;
 reg [ 7:0]  rx_data[7:0];
 integer     length = 0;
@@ -236,6 +245,10 @@ always @ (posedge clk) begin
       end
    end
 
+   if (flash_reset_hold != 0) flash_reset_hold <= flash_reset_hold - 7'd1;
+   if (state == RX && i_tvalid && rx_counter == 7) idle_timer <= 0; // a complete command arrived
+   else if (idle_timer < IDLE_LIMIT) idle_timer <= idle_timer + 32'd1;
+
    case (state)
    INIT : begin
       spireset_L <= 1'b1;
@@ -269,6 +282,7 @@ always @ (posedge clk) begin
          if (rx_counter==7) begin
             state <= PROCESS;
             rx_counter <= 0;
+            flash_timer <= 0;
          end
          else rx_counter <= rx_counter + 4'd1;
       end
@@ -341,9 +355,13 @@ always @ (posedge clk) begin
          16: o_tdata <= {12'd0, sample2_triggered_sync};
          17: o_tdata <= {12'd0, sample3_triggered_sync};
          18: o_tdata <= {12'd0, sample4_triggered_sync};
-         19: begin
-            reloadflash <= rx_data[2][0];
-            o_tdata <= 999;
+         19: begin // reload the firmware from flash: only with the padding the software sends (2,19,1,0,100,100,100,100),
+                   // so that garbled data (e.g. a firmware upload that got out of step) can't load a half-written flash
+            if (rx_data[3]==0 && rx_data[4]==100 && rx_data[5]==100 && rx_data[6]==100 && rx_data[7]==100) begin
+               reloadflash <= rx_data[2][0];
+               o_tdata <= 999;
+            end
+            else o_tdata <= 998;
          end
          20: begin
             trigger_options[0] <= rx_data[2];
@@ -355,6 +373,7 @@ always @ (posedge clk) begin
             o_tdata <= {24'd0,fanpwm};
          end
          22: o_tdata <= watchdog_counter;
+         23: o_tdata <= {16'd0, flash_timeout_count, idle_reset_count}; // safeguard counters
          default: o_tdata <= 0;
          endcase
          `SEND_STD_USB_RESPONSE
@@ -458,9 +477,13 @@ always @ (posedge clk) begin
          state <= PLLCLOCK;
       end
 
-      7 : begin // try to switch clocks
-         clkswitch <= ~clkswitch;
-         o_tdata <= {8'd0,8'd0,4'd0,lockinfo,7'd0,~clkswitch};
+      7 : begin // try to switch clocks: only with the padding the software sends (7,0,0,0,99,99,99,99), so that garbled
+                // data can't switch a board to a clock that isn't there
+         if (rx_data[4]==99 && rx_data[5]==99 && rx_data[6]==99 && rx_data[7]==99) begin
+            clkswitch <= ~clkswitch;
+            o_tdata <= {8'd0,8'd0,4'd0,lockinfo,7'd0,~clkswitch};
+         end
+         else o_tdata <= {8'd0,8'd0,4'd0,lockinfo,7'd0,clkswitch};
          `SEND_STD_USB_RESPONSE
       end
 
@@ -545,7 +568,7 @@ always @ (posedge clk) begin
       15 : begin // read from flash
          case (flashstate)
          0 : begin
-            if (!flash_busy) begin
+            if (!flash_busy && flash_reset_hold == 0) begin // (not while the flash controller is being reset)
                flash_addr <= {rx_data[1],rx_data[2],rx_data[3]};
                if (flashbusycounter==8) begin // wait for flash to not be busy, then start (need extra 2 clk_over_4 cycles according to note in datasheet)
                   flashbusycounter<=0;
@@ -581,7 +604,7 @@ always @ (posedge clk) begin
       16 : begin // write to flash
          case (flashstate)
          0 : begin
-            if (!flash_busy) begin
+            if (!flash_busy && flash_reset_hold == 0) begin // (not while the flash controller is being reset)
                flash_addr <= {rx_data[1],rx_data[2],rx_data[3]};
                flash_datain <= rx_data[4];
                if (flashbusycounter==8) begin // wait for flash to not be busy, then start (need extra 2 clk_over_4 cycles according to note in datasheet)
@@ -598,7 +621,7 @@ always @ (posedge clk) begin
                   flash_write <= 1'b1;
                   flashstate <= 4'd2;
                end
-               else flashstate <= 4'd3;
+               else flashstate <= 4'd4; // not done: the command is garbled
             end
             else flashbusycounter <= flashbusycounter+4'd1;
          end
@@ -617,6 +640,11 @@ always @ (posedge clk) begin
             o_tdata <= {8'd0, 8'd0, 8'd0, 8'd200};
             `SEND_STD_USB_RESPONSE
          end
+         4 : begin // garbled command, nothing written
+            flashstate <= 4'd0;
+            o_tdata <= {8'd0, 8'd0, 8'd0, 8'd201};
+            `SEND_STD_USB_RESPONSE
+         end
          default : flashstate <= 4'd0;
          endcase
       end
@@ -624,14 +652,14 @@ always @ (posedge clk) begin
       17 : begin // erase flash
          case (flashstate)
          0 : begin
-            if (!flash_busy) begin
+            if (!flash_busy && flash_reset_hold == 0) begin // (not while the flash controller is being reset)
                if (flashbusycounter==12) begin // wait for flash to not be busy, then start (need extra 2 clk_over_4 cycles according to note in datasheet)
                   flashbusycounter<=0;
                   if (rx_data[5]==100 && rx_data[6]==101 && rx_data[7]==102) begin
                      flash_bulk_erase <= 1'b1;
                      flashstate <= 4'd1;
                   end
-                  else flashstate <= 4'd2;
+                  else flashstate <= 4'd3; // not done: the command is garbled
                end
                else flashbusycounter <= flashbusycounter+4'd1;
             end
@@ -649,6 +677,11 @@ always @ (posedge clk) begin
          2 : begin // we'll return immediately, future operations will wait for busy to be deasserted
             flashstate <= 4'd0;
             o_tdata <= {8'd0, 8'd0, 8'd0, 8'd222};
+            `SEND_STD_USB_RESPONSE
+         end
+         3 : begin // garbled command, nothing erased
+            flashstate <= 4'd0;
+            o_tdata <= {8'd0, 8'd0, 8'd0, 8'd223};
             `SEND_STD_USB_RESPONSE
          end
          default : flashstate <= 4'd0;
@@ -816,6 +849,34 @@ always @ (posedge clk) begin
       o_tvalid <= 1'b0;
       state <= INIT;
    end
+
+   // A flash command that has waited too long for the flash controller: abort it with an error reply, and reset the
+   // flash controller, so the board keeps answering and the firmware upload can be tried again
+   if (state == PROCESS && (rx_data[0] == 15 || rx_data[0] == 16 || rx_data[0] == 17)) begin
+      if (flash_timer >= FLASH_TIMEOUT) begin
+         flash_timer <= 0;
+         flashstate <= 0;
+         flashbusycounter <= 0;
+         flash_rden <= 1'b0;
+         flash_read <= 1'b0;
+         flash_write <= 1'b0;
+         flash_bulk_erase <= 1'b0;
+         flash_reset_hold <= 7'd127;
+         flash_timeout_count <= flash_timeout_count + 8'd1;
+         o_tdata <= 32'hEE0000EE;
+         `SEND_STD_USB_RESPONSE
+      end
+      else flash_timer <= flash_timer + 1;
+   end
+
+   // No command for a long time: start the command handler over, and reset the flash controller
+   if (idle_timer >= IDLE_LIMIT && !(state == RX && i_tvalid)) begin // (not while a byte arrives)
+      idle_timer <= 0;
+      idle_reset_count <= idle_reset_count + 8'd1;
+      flash_reset_hold <= 7'd127;
+      o_tvalid <= 1'b0;
+      state <= INIT;
+   end
 end
 
 // fan PWM control
@@ -851,7 +912,7 @@ always @ (posedge clk50) begin
    endcase
 end
 
-assign flash_reset = ~rstn; // active high flash controller reset signal
+assign flash_reset = ~rstn | (flash_reset_hold != 0); // active high flash controller reset signal
 assign i_tready = (state == RX); // for FT232H data output
 assign o_tkeep  = (length>=4) ? 4'b1111 : (length==3) ? 4'b0111 :(length==2) ? 4'b0011 : (length==1) ? 4'b0001 : /*length==0*/ 4'b0000;
 assign o_tlast  = (length>=4) ? 1'b0 : 1'b1;
