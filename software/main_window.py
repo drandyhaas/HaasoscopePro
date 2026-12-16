@@ -13,7 +13,7 @@ from PyQt5.QtGui import QPalette, QColor
 # Import all the refactored components
 from scope_state import ScopeState
 from hardware_controller import HardwareController
-from data_processor import DataProcessor, format_freq
+from data_processor import DataProcessor, format_freq, interleaving_doubles_rate
 from plot_manager import PlotManager
 from data_recorder import DataRecorder
 from histogram_window import HistogramWindow
@@ -1262,7 +1262,7 @@ class MainWindow(TemplateBaseClass):
                 if self.ui.actionAuto_oversample_alignment.isChecked():
                     self.set_interleaved(cal_board, True)  # (the pair calibrated, not the active board's)
             elif done is None:
-                print("Autocalibration failed to find edges in the data.")
+                print(self.autocalib_collector.failure or "Autocalibration failed to find edges in the data.")
                 self.end_autocalibration()
 
     def end_autocalibration(self):
@@ -1473,7 +1473,7 @@ class MainWindow(TemplateBaseClass):
         s = self.state
         if s.num_board < 1 or self.fps is None: return
         sradjust = 1e9
-        if s.dointerleaved[s.activeboard]: sradjust = 2e9
+        if interleaving_doubles_rate(s, s.activeboard): sradjust = 2e9
         elif s.dotwochannel[s.activeboard]: sradjust = 0.5e9
         highres = self.ui.actionHigh_resolution.isChecked()
         effective_sr = s.samplerate * sradjust / (s.downsamplefactor if not highres else 1)
