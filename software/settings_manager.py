@@ -141,6 +141,7 @@ def _collect_setup(main_window):
         # Processing settings
         'doresamp': s.doresamp,
         'saved_doresamp': s.saved_doresamp,
+        'resamp_overridden': s.resamp_overridden,
         'fitwidthfraction': s.fitwidthfraction,
 
         # FFT and reference settings
@@ -276,8 +277,9 @@ def load_setup(main_window):
         main_window.dostartstop()
 
     error = None
+    needs_lvds_calibration = False
     try:
-        _apply_setup(main_window, setup)
+        needs_lvds_calibration = _apply_setup(main_window, setup)
     except Exception as e:
         error = e
         print(f"Failed to apply setup from {filename}:")
@@ -294,6 +296,17 @@ def load_setup(main_window):
     # Resume acquisition if it was running
     if not was_paused:
         main_window.dostartstop()
+
+    if error is None and needs_lvds_calibration:
+        trigger_board = _channel_trigger_board(main_window.state)
+        if not main_window.state.paused:  # (as when the trigger board is chosen in the GUI)
+            print(f"No LVDS calibration found for trigger board {trigger_board}. Starting automatic calibration...")
+            success, message = main_window.controller.calibrate_lvds_delays()
+            if not success:
+                print(f"Auto-calibration failed: {message}")
+        else:
+            notes.append(f"Board {trigger_board} is now the trigger board and has no board-to-board trigger delay "
+                         f"calibration yet: start acquisition and use Calibration > Board LVDS delays.")
 
     if error is not None:
         outcome = "The previous settings were restored." if restored else "Some of its settings may have been applied."
@@ -312,15 +325,15 @@ _PER_BOARD_KEYS = ('dotwochannel', 'dooversample', 'dointerleaved', 'triggerdelt
                    'fallingedge', 'triggertype', 'triggertimethresh', 'trigger_delay', 'trigger_holdoff', 'doexttrig',
                    'doextsmatrig', 'tad', 'toff', 'auxoutval', 'pulse_stabilizer_enabled')
 _PER_CHANNEL_KEYS = ('gain', 'offset', 'acdc', 'mohm', 'att', 'tenx', 'lpf', 'time_skew', 'channel_names', 'doresamp',
-                     'saved_doresamp', 'persist_time', 'persist_lines_enabled', 'persist_avg_enabled',
-                     'persist_heatmap_enabled', 'channel_enabled', 'channel_visible', 'channel_colors')
+                     'saved_doresamp', 'resamp_overridden', 'persist_time', 'persist_lines_enabled',
+                     'persist_avg_enabled', 'persist_heatmap_enabled', 'channel_enabled', 'channel_visible', 'channel_colors')
 _NUMBER_KEYS = ('downsample', 'expect_samples', 'isrolling', 'activeboard', 'selectedchannel', 'triggerlevel',
                 'triggerpos', 'downsamplezoom', 'min_x', 'max_x', 'fitwidthfraction', 'line_width',
                 'heatmap_smoothing_sigma', 'savgol_window_length', 'savgol_polyorder', 'math_channels_next_color_index')
 _FLOAT_KEYS = ('time_skew', 'min_x', 'max_x', 'fitwidthfraction', 'heatmap_smoothing_sigma')  # other numbers are whole
 _STRING_KEYS = ('channel_names', 'channel_colors')
-_BOOL_KEYS = ('getone', 'dodrawing', 'xy_mode', 'xy_window_visible', 'zoom_window_visible', 'show_reference',
-              'grid_visible', 'markers_visible', 'voltage_axis_visible', 'pan_and_zoom', 'peak_detect',
+_BOOL_KEYS = ('getone', 'resamp_overridden', 'dodrawing', 'xy_mode', 'xy_window_visible', 'zoom_window_visible',
+              'show_reference', 'grid_visible', 'markers_visible', 'voltage_axis_visible', 'pan_and_zoom', 'peak_detect',
               'channel_name_legend', 'zoom_window_crosshairs', 'cursors_visible', 'time_relative', 'snap_to_waveform',
               'risetime_fit_lines', 'trigger_info', 'high_resolution', 'trig_stabilizer_enabled',
               'extra_trig_stabilizer_enabled', 'oversampling_controls', 'pll_controls', 'auto_oversample_alignment',
@@ -526,8 +539,14 @@ def _fit_setup_to_scope(setup, main_window):
     return notes
 
 
+def _channel_trigger_board(s):
+    """The board that triggers on its own channels (and the others from it), or None (e.g. external SMA trigger)."""
+    return next((board for board in range(s.num_board) if not s.doexttrig[board] and not s.doextsmatrig[board]), None)
+
+
 def _apply_setup(main_window, setup):
-    """Restore the state, the UI and the boards from a setup that _fit_setup_to_scope() has fitted to this scope."""
+    """Restore the state, the UI and the boards from a setup that _fit_setup_to_scope() has fitted to this scope.
+    Returns whether the board-to-board trigger delays must be calibrated (a new trigger board without saved ones)."""
     s = main_window.state
 
     # Board mode settings - LOAD THESE FIRST before other settings
@@ -622,12 +641,19 @@ def _apply_setup(main_window, setup):
     if 'trigger_holdoff' in setup:
         s.trigger_holdoff = setup['trigger_holdoff']
         main_window.ui.trigger_holdoff_box.setValue(s.trigger_holdoff[s.activeboard])
+    trigger_board_before = _channel_trigger_board(s)
     if 'doexttrig' in setup:
         s.doexttrig = setup['doexttrig']
         # Boards on external trigger must not roll, and set_rolling() above went by the trigger sources from before
         main_window.controller.set_rolling(s.isrolling)
     if 'doextsmatrig' in setup:
         s.doextsmatrig = setup['doextsmatrig']
+    # A new trigger board needs its own board-to-board trigger delays (LVDS calibration), as when it is chosen in the
+    # GUI: the saved ones if there are any, otherwise a calibration once acquisition runs (see load_setup).
+    needs_lvds_calibration = False
+    trigger_board = _channel_trigger_board(s)
+    if s.num_board >= 2 and trigger_board is not None and trigger_board != trigger_board_before:
+        needs_lvds_calibration = not main_window.controller.restore_lvds_calibration(trigger_board)
 
     # Channel settings
     if 'gain' in setup:
@@ -678,16 +704,18 @@ def _apply_setup(main_window, setup):
     # Processing settings (doresamp and saved_doresamp are per-channel lists here, also from old single-value files)
     if 'saved_doresamp' in setup:
         s.saved_doresamp = setup['saved_doresamp']
+    if 'resamp_overridden' in setup:
+        s.resamp_overridden = setup['resamp_overridden']
     if 'doresamp' in setup:
-        loaded_doresamp = setup['doresamp']
-
-        # If downsample >= 0, force doresamp to 0 and save the loaded value
-        if s.downsample >= 0:
-            s.saved_doresamp = loaded_doresamp
-            s.doresamp = [0] * (s.num_board * s.num_chan_per_board)
-        else:
-            s.doresamp = loaded_doresamp
+        # Restored as saved: it was saved together with the downsample restored above. (Setting all of it to 0 when not
+        # zoomed, as before, lost resamp values chosen by hand.) Files from before resamp_overridden was saved: a
+        # channel resampled when not zoomed was chosen by hand.
+        s.doresamp = setup['doresamp']
+        if 'resamp_overridden' not in setup and s.downsample >= 0:
+            s.resamp_overridden = [r != 0 for r in s.doresamp]
+        main_window.ui.resampBox.blockSignals(True)  # (resamp_changed would mark the active channel as set by hand)
         main_window.ui.resampBox.setValue(s.doresamp[s.activexychannel])
+        main_window.ui.resampBox.blockSignals(False)
     if 'fitwidthfraction' in setup:
         s.fitwidthfraction = setup['fitwidthfraction']
 
@@ -1090,3 +1118,5 @@ def _apply_setup(main_window, setup):
         main_window.ui.actionZoom_window.setChecked(True)
         # Emit initial zoom region to update the zoom window's view range
         main_window.plot_manager.on_zoom_roi_changed()
+
+    return needs_lvds_calibration

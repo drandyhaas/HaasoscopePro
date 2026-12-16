@@ -41,7 +41,7 @@ class FFTWindow(FFTTemplateBaseClass):
         # Configure the plot widget
         self.plot = self.ui.plot
         self.plot.setLabel('bottom', 'Frequency (MHz)')
-        self.plot.setLabel('left', 'Amplitude')
+        self.plot.setLabel('left', 'Amplitude (div)')
         self.plot.showGrid(x=True, y=True, alpha=.8)
         self.plot.setMenuEnabled(False)
         self.plot.setMouseEnabled(x=True, y=False)  # Allow mouse pan/zoom on X axis ONLY
@@ -332,7 +332,7 @@ class FFTWindow(FFTTemplateBaseClass):
     def log_scale(self):
         self.dolog = self.ui.actionLog_scale.isChecked()
         self.plot.setLogMode(x=False, y=self.dolog)
-        self.plot.setLabel('left', 'log10 Amplitude' if self.dolog else 'Amplitude')
+        self.plot.setLabel('left', 'log10 Amplitude (div)' if self.dolog else 'Amplitude (div)')
         self.new_plot = True
     
     def closeEvent(self, event):

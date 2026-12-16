@@ -12,7 +12,7 @@ from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QComboBox,
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QPixmap, QIcon
 import numpy as np
-from scipy import signal, interpolate
+from scipy import signal
 
 
 # --- Custom operation expressions ---
@@ -1282,20 +1282,20 @@ class MathChannelsWindow(QWidget):
             }
             btype = btype_map[filter_type]
 
-            # Design the filter based on filter design type
-            if 'Butterworth' in filter_design:
-                b, a = signal.butter(filter_order, wn, btype=btype)
-            elif 'Chebyshev' in filter_design:
+            # Design the filter based on filter design type, as second-order sections: with cutoffs far below
+            # the sample rate (e.g. 1 MHz at 3.2 GS/s) the (b, a) form is numerically unstable
+            if 'Chebyshev' in filter_design:
                 ripple_db = filter_config.get('ripple_db', 0.5)
-                b, a = signal.cheby1(filter_order, ripple_db, wn, btype=btype)
+                sos = signal.cheby1(filter_order, ripple_db, wn, btype=btype, output='sos')
             else:
-                # Default to Butterworth
-                b, a = signal.butter(filter_order, wn, btype=btype)
+                # Butterworth (also the default)
+                sos = signal.butter(filter_order, wn, btype=btype, output='sos')
 
-            # Apply the filter using filtfilt for zero-phase filtering
-            y_filtered = signal.filtfilt(b, a, y_data)
-
-            return y_filtered
+            # Apply the filter forwards and backwards for zero-phase filtering. Pad the ends as much as
+            # sosfiltfilt does by default (and filtfilt did), but no more than a short trace allows.
+            ntaps = 2 * len(sos) + 1 - min((sos[:, 2] == 0).sum(), (sos[:, 5] == 0).sum())
+            padlen = min(3 * ntaps, len(y_data) - 1)
+            return signal.sosfiltfilt(sos, y_data, padlen=padlen)
 
         except Exception as e:
             print(f"Error applying {filter_type} filter: {e}")
@@ -1336,21 +1336,12 @@ class MathChannelsWindow(QWidget):
             has_fractional_shift = fractional_part > 1e-9  # Tolerance for floating point comparison
 
             if use_interpolation and has_fractional_shift:
-                # Use interpolation for sub-sample accurate shifting
-                # Create interpolation function (linear interpolation)
-                # Use 'extrapolate' to handle edge cases
-                interp_func = interpolate.interp1d(
-                    x_data, y_data, kind='linear',
-                    bounds_error=False, fill_value='extrapolate'
-                )
-
-                # Calculate shifted time points
-                # Positive shift = delay (shift right), so subtract from time
-                # Negative shift = advance (shift left), so add to time
-                x_shifted = x_data - (shift_samples * dt)
-
-                # Interpolate at the shifted time points
-                y_shifted = interp_func(x_shifted)
+                # Sub-sample accurate shift with circular wrapping, like the integer shift below:
+                # y_shifted[n] = y[n - shift], linearly interpolated between the two nearest samples.
+                # Positive shift = delay (shift right), Negative shift = advance (shift left)
+                whole = int(np.floor(shift_samples))
+                frac = shift_samples - whole
+                y_shifted = (1.0 - frac) * np.roll(y_data, whole) + frac * np.roll(y_data, whole + 1)
 
                 return y_shifted
             else:
@@ -2114,16 +2105,16 @@ class MathChannelsWindow(QWidget):
                             end = min(len(y1), i + window_size // 2 + 1)
                             y_result[i] = np.max(y_abs[start:end])
                     elif operation == 'Smooth':
-                        # Moving average smoothing
-                        window_size = 10  # this is how many samples we average
-                        # Use the first input channel's resamp if it's a regular channel, otherwise use active channel
-                        resamp_factor = self.state.doresamp[ch1_idx] if isinstance(ch1_idx, int) else self.state.doresamp[self.state.activexychannel]
-                        if resamp_factor: window_size *= resamp_factor
-                        y_result = np.zeros_like(y1)
-                        for i in range(len(y1)):
-                            start = max(0, i - window_size // 2)
-                            end = min(len(y1), i + window_size // 2 + 1)
-                            y_result[i] = np.mean(y1[start:end])
+                        # Moving average smoothing: the mean of the samples from i - window_size // 2 to
+                        # i + window_size // 2 (fewer at the ends). The input is not resampled (math runs on the
+                        # data before the display resampling), so the window doesn't depend on resamp.
+                        window_size = 10
+                        half = window_size // 2
+                        kernel = np.ones(2 * half + 1)
+                        n = len(y1)
+                        sums = np.convolve(y1, kernel)[half:half + n]
+                        counts = np.convolve(np.ones(n), kernel)[half:half + n]
+                        y_result = sums / counts
                     elif operation == 'Minimum':
                         # Running minimum - track minimum value seen at each time point
                         math_name = math_def['name']

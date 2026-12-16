@@ -26,13 +26,16 @@ The FIR correction is applied in the waveform processing pipeline at this locati
 ```
 Hardware → DataProcessor (unpack, scale, LPF)
     → Board Trigger Stabilizer
-    → PlotManager → Extra Trigger Stabilizer
-    → Time Skew Correction
-    → **FIR Frequency Response Correction** ← NEW
+    → PlotManager → Interleaving (interleaved boards)
+    → **FIR Frequency Response Correction**
+    → Resampling for display (resamp)
+    → Extra Trigger Stabilizer, Time Skew Correction
     → Display
 ```
 
-This ensures corrections are applied after trigger stabilization but before display.
+The correction is applied at the native sample rate it was calibrated at, before the display resampling (on resampled
+data the same taps would act on other frequencies). The display, measurements, math channels and FFT all see the
+corrected data. It applies only at the full sample rate (downsample 0 or zoomed in), see "Downsample handling" below.
 
 ## Usage Instructions
 
@@ -83,7 +86,7 @@ The FIR calibration system automatically detects the current operating mode and 
 ### 2. Set Maximum Sample Rate
 - **IMPORTANT**: Set **Downsample to 0** (maximum sample rate) before calibration
 - Calibration must be performed at maximum sample rate for best results
-- After calibration, corrections can be used at downsampled rates (though with reduced accuracy)
+- The corrections are applied only at the maximum sample rate (downsample 0 or zoomed in), and are off at downsampled rates
 - **Depth**: The software automatically increases depth to 1000 samples during calibration for optimal frequency resolution
   - Your current depth setting is temporarily changed and then restored
   - This gives the finest possible frequency resolution (Δf = sample_rate / 1000)
@@ -127,9 +130,9 @@ The FIR calibration system automatically detects the current operating mode and 
 - **Sample rate validation**: When loading, the software checks if the base sample rate matches
 - **Downsample handling**:
   - Calibration must be done at downsample=0 (maximum sample rate)
-  - The calibration can be used at downsampled rates (downsample>0)
-  - When loading at downsample>0, you'll be informed that accuracy may be reduced
-  - For best results, use downsample=0 when applying corrections
+  - The correction is applied only at that rate (downsample 0, or zoomed in further). At downsample>0 the samples are
+    further apart, so the same taps would correct the wrong frequencies: the correction is skipped there, even with
+    "Apply FIR corrections" checked
 - **Note**: Calibration is specific to the hardware's base sample rate. Different hardware units need separate calibrations
 - **Recommended workflow**:
   1. Connect 10 MHz square wave to input
@@ -172,7 +175,7 @@ The FIR calibration system automatically detects the current operating mode and 
   - **Interleaved mode**: 6.4 GHz (2x base sample rate)
 - The filter is stored with the sample rate it was calibrated at
 - **Important**: If you change base sample rates, you should re-run calibration
-- Can be used at different downsample settings (with reduced accuracy)
+- Applied only at downsample 0 (or zoomed in), where the sample rate is the calibrated one
 
 ### Hardware LPF Cutoff Limits
 The hardware has different anti-alias low-pass filters in each mode. The calibration automatically detects the mode and only corrects frequencies below the hardware cutoff:
@@ -338,7 +341,7 @@ state.fir_freq_response_interleaved          # dict: Measured H(f)
 **"FIR calibration must be performed at maximum sample rate"**
 - Set Downsample to 0 before running calibration
 - The downsample control should show 0 (no downsampling)
-- After calibration, you can use any downsample setting, but accuracy is best at downsample=0
+- After calibration, the corrections apply whenever the scope runs at downsample 0 (or zoomed in)
 
 **"Only captured N waveforms"**
 - Ensure scope is acquiring (not paused)
@@ -496,7 +499,7 @@ for each waveform:
     y_corrected = filtfilt(fir_coefficients, [1.0], y_measured)
 ```
 - Zero-phase filtering (no group delay)
-- Applied to both resampled and non-resampled data
+- Applied once per waveform at the native sample rate, before resampling for display
 - Used for display, math channels, FFT, etc.
 
 ## Technical Notes (Implementation Details)
