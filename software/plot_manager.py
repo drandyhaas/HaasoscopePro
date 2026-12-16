@@ -10,7 +10,7 @@ from collections import deque
 import colorsys
 from scipy.signal import resample, resample_poly, filtfilt, savgol_filter
 from scipy.interpolate import interp1d
-from data_processor import find_crossing_distance
+from data_processor import find_crossing_distance, trigger_threshold, pulse_stabilizer_level
 from cursor_manager import CursorManager
 from heatmap_manager import HeatmapManager
 import math
@@ -325,6 +325,7 @@ class PlotManager(pg.QtCore.QObject):
 
     def update_plots(self, xy_data, xydatainterleaved):
         """Updates all visible waveform plots with new data."""
+        self.state.extra_trig_correction = 0.0  # (set below, for SCPI, if the extra trigger stabilizer shifts the traces)
         if not self.state.dodrawing:
             return
         s = self.state
@@ -409,13 +410,11 @@ class PlotManager(pg.QtCore.QObject):
         if s.extra_trig_stabilizer_enabled and s.noextboard != -1: # and s.downsamplefactor==1: # disable at less zoom?
             # Use the first channel of the noextboard for correction calculation
             noext_li = s.noextboard * s.num_chan_per_board
-            if s.dotwochannel: noext_li += s.triggerchan[s.noextboard]
+            if s.dotwochannel[s.noextboard]: noext_li += s.triggerchan[s.noextboard]
             if processed_data[noext_li] is not None:
                 xdatanew, ydatanew = processed_data[noext_li]
                 vline_time = self.otherlines['vline'].value()
-                hline_pos = (s.triggerlevel - 127) * s.yscale * 256
-                # Include triggerdelta in the threshold (per-board setting)
-                hline_threshold = hline_pos + s.triggerdelta[s.noextboard] * s.yscale * 256
+                hline_threshold = trigger_threshold(s, s.noextboard)  # where the firmware fires
 
                 fitwidth = (s.max_x - s.min_x)
                 xc = xdatanew[(xdatanew > vline_time - fitwidth) & (xdatanew < vline_time + fitwidth)]
@@ -439,25 +438,7 @@ class PlotManager(pg.QtCore.QObject):
                         # Find index closest to trigger position
                         trigger_idx = np.argmin(np.abs(xc - vline_time))
                         delta_threshold = s.triggerdelta[s.noextboard] * s.yscale * 256
-
-                        # Search forward for maximum (stops when data goes down by more than delta)
-                        edge_max = yc[trigger_idx]
-                        for i in range(trigger_idx, len(yc)):
-                            if yc[i] > edge_max:
-                                edge_max = yc[i]
-                            elif edge_max - yc[i] > delta_threshold:
-                                break
-
-                        # Search backward for minimum (stops when data goes up by more than delta)
-                        edge_min = yc[trigger_idx]
-                        for i in range(trigger_idx, -1, -1):
-                            if yc[i] < edge_min:
-                                edge_min = yc[i]
-                            elif yc[i] - edge_min > 0: # delta_threshold: # finding the min we just ask it to be about flat
-                                break
-
-                        threshold_to_use = (edge_min + edge_max) / 2.0
-                        #print(edge_max, edge_min)
+                        threshold_to_use = pulse_stabilizer_level(yc, trigger_idx, delta_threshold)
 
                     if xc.size > 1:
                         distcorrtemp = find_crossing_distance(yc, threshold_to_use, vline_time, xc[0], xc[1] - xc[0])
@@ -468,6 +449,7 @@ class PlotManager(pg.QtCore.QObject):
                             # No need to clamp the correction to stay within the limit, since it is starting fresh every time
                             # Store the correction to apply to all boards
                             extra_trig_correction = distcorrtemp
+                            s.extra_trig_correction = distcorrtemp
 
         # Second pass: apply correction and plot
         for li in range(self.nlines):

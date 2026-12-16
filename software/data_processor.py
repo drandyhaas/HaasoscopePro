@@ -136,6 +136,40 @@ def find_crossing_distance(y_data, y_threshold, x_ref, x0=0.0, dx=1.0, rising=Tr
     return closest_x_intersect - x_ref
 
 
+def pulse_stabilizer_level(y_data, trigger_idx, delta):
+    """
+    The level the pulse stabilizer aligns on: halfway between the bottom and the top of the (rising) edge at
+    trigger_idx. From there it looks forward for the top, until the data has come down by more than delta from it, and
+    back for the bottom, until the data has gone up by more than delta from it, so that noise on the edge doesn't stop
+    either search early.
+    """
+    edge_max = y_data[trigger_idx]
+    for i in range(trigger_idx, len(y_data)):
+        if y_data[i] > edge_max:
+            edge_max = y_data[i]
+        elif edge_max - y_data[i] > delta:
+            break
+    edge_min = y_data[trigger_idx]
+    for i in range(trigger_idx, -1, -1):
+        if y_data[i] < edge_min:
+            edge_min = y_data[i]
+        elif y_data[i] - edge_min > delta:
+            break
+    return (edge_min + edge_max) / 2.0
+
+
+def trigger_threshold(state, board_idx):
+    """
+    The level at which the firmware fires this board's edge trigger, in the units of the traces: a rising edge above
+    triggerlevel + triggerdelta, a falling edge below triggerlevel - triggerdelta. The firmware's thresholds are
+    16 * (setting - 128) + 8 ADC counts for the setting triggerlevel + 1 +- triggerdelta (thresh_from_setting in
+    command_processor.v), and the traces hold ADC counts * 16 * yscale.
+    """
+    delta = state.triggerdelta[board_idx]
+    setting = state.triggerlevel + 1 + (-delta if state.fallingedge[board_idx] else delta)
+    return (16 * (setting - 128) + 8) * 16 * state.yscale
+
+
 # #############################################################################
 # DataProcessor Class
 # #############################################################################
@@ -284,30 +318,38 @@ class DataProcessor:
                 xy_data_array[c2_idx][1] = filtfilt(fb, fa, xy_data_array[c2_idx][1])
 
     def _apply_board_stabilizer(self, board_idx, xy_data_array):
-        """Applies board-level trigger stabilization."""
+        """
+        Board-level trigger stabilizer: shifts this board's time axis so that the trigger edge crosses the trigger
+        threshold at the trigger line, where the firmware's trigger position alone puts it only to within a sample. A
+        self-triggering board finds the crossing nearest the line in its trigger channel; a board triggered by another
+        board takes that board's shift for this event (boards are processed self-triggering board first).
+        The shift is worked out afresh for every event, from the plain time axis: an event without a crossing near the
+        line, e.g. one the Auto mode forced, is drawn unshifted, not with the last event's shift.
+          s.totdistcorr[b]: the shift on board b's time axis now, in the axis' units (a two-channel board's axis is
+                            drawn doubled, so there it is half the shift in time)
+          s.distcorr[b]:    the shift in time this event (in the display's time units), or None
+        """
         s = self.state
-        if not s.trig_stabilizer_enabled: # or s.downsamplefactor>1: # disable at less zoom?
+        nchan = s.num_chan_per_board
+
+        # Undo the last event's shift
+        if s.totdistcorr[board_idx]:
+            for i in range(nchan):
+                xy_data_array[board_idx * nchan + i][0] += s.totdistcorr[board_idx]
+            s.totdistcorr[board_idx] = 0
+        s.distcorr[board_idx] = None
+        if not s.trig_stabilizer_enabled:
             return
+        axis_scale = 2 if s.dotwochannel[board_idx] else 1  # time per unit of this board's axis, in display units
 
         # Calculate vline_time - the position in the raw data where we expect the trigger crossing.
         # In two-channel mode, each hardware sample produces 20 array elements (not 40).
         samples_per_trigger = 2 * 10 if s.dotwochannel[board_idx] else 4 * 10
         vline_time = samples_per_trigger * (s.triggerpos + 1.0) * (s.downsamplefactor / s.nsunits / s.samplerate)
 
-        hline_pos = (s.triggerlevel - 127) * s.yscale * 256
-        # Include triggerdelta in the threshold (per-board setting)
-        hline_threshold = hline_pos + s.triggerdelta[board_idx] * s.yscale*256
-
-        # --- This is the Board-level alignment logic from the original drawchannels() ---
-        if abs(s.totdistcorr[board_idx]) > s.distcorrtol * s.downsamplefactor:
-            for i in range(s.num_chan_per_board):
-                xy_data_array[board_idx * s.num_chan_per_board + i][0] += s.totdistcorr[board_idx]
-            s.totdistcorr[board_idx] = 0
-            #print("board",board_idx,"totdistcorr cleared")
-
-        distcorrtemp = None
+        shift = None  # in time (display units)
         if s.doexttrig[board_idx]:
-            if s.noextboard != -1: distcorrtemp = s.distcorr[s.noextboard]
+            if s.noextboard != -1 and s.noextboard != board_idx: shift = s.distcorr[s.noextboard]
         else:
             triggering_chan_idx = board_idx * s.num_chan_per_board + s.triggerchan[board_idx]
             thed = xy_data_array[triggering_chan_idx]
@@ -321,21 +363,22 @@ class DataProcessor:
                 yc = thed[1][(thed[0] > vline_time - fitwidth) & (thed[0] < vline_time + fitwidth)]
 
                 # For falling edges, invert both the signal and the threshold
-                threshold_to_use = hline_threshold
+                threshold_to_use = trigger_threshold(s, board_idx)
                 if s.fallingedge[board_idx]:
                     yc = -yc
-                    threshold_to_use = -hline_threshold
+                    threshold_to_use = -threshold_to_use
 
                 if xc.size > 1:
                     distcorrtemp = find_crossing_distance(yc, threshold_to_use, vline_time, xc[0], xc[1] - xc[0])
-                    #print("board",board_idx,"distcorrtemp", distcorrtemp)
+                    # at most distcorrtol * downsamplefactor ns (in this board's axis units)
+                    if distcorrtemp is not None and abs(distcorrtemp) < s.distcorrtol * s.downsamplefactor / s.nsunits:
+                        shift = distcorrtemp * axis_scale
 
-        if distcorrtemp is not None and abs(distcorrtemp) < s.distcorrtol * s.downsamplefactor:
-            s.distcorr[board_idx] = distcorrtemp
-            for i in range(s.num_chan_per_board):
-                xy_data_array[board_idx * s.num_chan_per_board + i][0] -= s.distcorr[board_idx]
-            s.totdistcorr[board_idx] += s.distcorr[board_idx]
-            #print("board",board_idx,"totdistcorr", s.totdistcorr[board_idx])
+        if shift is not None:
+            s.distcorr[board_idx] = shift
+            s.totdistcorr[board_idx] = shift / axis_scale
+            for i in range(nchan):
+                xy_data_array[board_idx * nchan + i][0] -= s.totdistcorr[board_idx]
 
     def _calculate_pulse_width(self, x_data, y_data, vline, threshold):
         """Calculate the width of the pulse nearest to the trigger point (vline).
