@@ -23,6 +23,8 @@ class HardwareController:
         self.num_board = len(usbs)
         self.signals = HardwareControllerSignals()
         self.use_external_clock = [False] * self.num_board
+        # Boards set up completely (see setup_connection): only those may have their firmware replaced at startup
+        self.setup_complete = [False] * self.num_board
         # Thread pool for parallel board operations - use enough threads for all boards
         self.executor = ThreadPoolExecutor(max_workers=max(4, self.num_board * 2))
         self.got_exception = False
@@ -53,11 +55,16 @@ class HardwareController:
 
     def setup_connection(self, board_idx, usb):
         print(f"Setting up board {board_idx}")
+        self.setup_complete[board_idx] = False
         ver = version(usb, False)
         self.state.firmwareversion[board_idx] = ver
-        if self.state.firmware_in_software < ver < 1000000: # don't worry about dummy firmware versions, but do fail if the real board firmware is newer than this software
-            print(f"Error - this board has newer firmware ({ver}) than this software works with ({self.state.firmware_in_software})!")
-            return False
+        if self.state.firmware_in_software < ver < 1000000: # (dummy boards have versions from 1000000 up)
+            # Set it up all the same: MainWindow then offers to install this software's firmware on it (or to get the
+            # newer software), and writing a board's flash is only safe once the board is set up completely. (On a
+            # board whose setup had stopped early, before its clocks were set up, the write hung partway, and the
+            # board could no longer start.)
+            print(f"Warning - this board has newer firmware ({ver}) than this software works with "
+                  f"({self.state.firmware_in_software})!")
         if ver < max(self.state.firmwareversion):
             print("Warning - this board has older firmware than another being used:",max(self.state.firmwareversion))
         if ver > min(self.state.firmwareversion) > -1:
@@ -65,9 +72,11 @@ class HardwareController:
         if 32 <= ver < 1000000:
             ver_minor = version_minor(usb, False)
             self.state.firmwareversion_minor[board_idx] = ver_minor
-        if not self.adfreset(board_idx):
+        adf_ok = self.adfreset(board_idx)
+        if not adf_ok:
             if not self.state.using_usb3: return False
-        if not setupboard(usb, self.state.dopattern, self.state.dotwochannel[board_idx], self.state.dooverrange, self.state.basevoltage == 200):
+        board_ok = setupboard(usb, self.state.dopattern, self.state.dotwochannel[board_idx], self.state.dooverrange, self.state.basevoltage == 200)
+        if not board_ok:
             if not self.state.using_usb3: return False
         for c in range(self.state.num_chan_per_board):
             setchanacdc(usb, c, False, self.state.dooversample[board_idx])
@@ -109,6 +118,7 @@ class HardwareController:
             return False  # Indicate that this board's setup failed
         # --- END OF HEALTH CHECK ---
 
+        self.setup_complete[board_idx] = adf_ok and board_ok  # (with --usb3 their failures don't fail the setup)
         return True
 
     def adfreset(self, board_idx):

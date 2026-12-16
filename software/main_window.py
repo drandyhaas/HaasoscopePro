@@ -146,7 +146,8 @@ class MainWindow(TemplateBaseClass):
                 setup_good = self.controller.setup_all_boards()
             except:
                 setup_good = False
-            if setup_good:
+            newer = self.boards_with_newer_firmware()
+            if setup_good and not newer:
                 self.controller.send_trigger_info_all()
                 self.ui.ToffBox.setValue(self.state.toff[self.state.activeboard])
                 #self.ui.resampBox.setValue(self.state.doresamp)
@@ -167,8 +168,11 @@ class MainWindow(TemplateBaseClass):
 
                 self.dostartstop()  # Start acquisition
                 self.setup_successful = True
-            elif self.offer_firmware_downgrade():
-                # Boards with newer firmware than this software works with: it offered a downgrade or the newer software
+            elif newer:
+                # Boards with newer firmware than this software works with: offer the newer software, or to install
+                # this software's firmware on them (a downgrade), but only if every board was set up completely
+                can_install = setup_good and all(self.controller.setup_complete[b] for b in newer)
+                self.offer_firmware_downgrade(newer, can_install)
                 self.closeEvent(None)
                 sys.exit(-1)
             else:
@@ -2643,7 +2647,7 @@ class MainWindow(TemplateBaseClass):
         """At startup: if any board has older firmware than the one this software works with and comes with
         (state.firmware_in_software), offers to update it now, later (asked again at the next start), or never for this
         version. Only the (major) version counts: software 33.x works with firmware 33. Dummy boards (version 1000000
-        and up) are left out. (Boards with newer firmware fail setup: see offer_firmware_downgrade.)"""
+        and up) are left out. (For boards with newer firmware, see offer_firmware_downgrade.)"""
         s = self.state
         bundled = s.firmware_in_software
         older = [b for b in range(s.num_board) if 0 <= s.firmwareversion[b] < bundled]
@@ -2681,35 +2685,44 @@ class MainWindow(TemplateBaseClass):
             except OSError as e:
                 print(f"Could not save the skipped firmware version: {e}")
 
-    def offer_firmware_downgrade(self):
-        """When board setup failed because boards have newer firmware than this software works with: offers to install
-        this software's firmware on them (a downgrade), or to get the newer software. Returns False if no board has
-        newer firmware (so the setup failed for another reason)."""
+    def boards_with_newer_firmware(self):
+        """The boards whose firmware is newer than the one this software works with (state.firmware_in_software).
+        Dummy boards (version 1000000 and up) are left out."""
+        s = self.state
+        return [b for b in range(s.num_board) if s.firmware_in_software < s.firmwareversion[b] < 1000000]
+
+    def offer_firmware_downgrade(self, newer, can_install):
+        """At startup, when the boards newer have newer firmware than this software works with: offers to get the newer
+        software, or, if can_install, to install this software's firmware on them (a downgrade). That is only offered
+        when every board was set up completely: writing the flash of a board whose setup had stopped early hung
+        partway, and the board could no longer start (until its firmware was written over JTAG)."""
         s = self.state
         bundled = s.firmware_in_software
-        newer = [b for b in range(s.num_board) if bundled < s.firmwareversion[b] < 1000000]
-        if not newer:
-            return False
         boards = "\n".join(f"Board {b}: firmware {self.firmware_name(b)}" for b in newer)
         msg = QMessageBox(self)
         msg.setIcon(QMessageBox.Warning)
         msg.setWindowTitle("Newer Firmware")
         msg.setText(f"This software (version {s.softwareversion}) works with firmware {bundled}, but "
                     f"{'this board has' if len(newer) == 1 else 'these boards have'} newer firmware:\n\n{boards}")
-        msg.setInformativeText(f"Usually it is better to get the newer software, which works with it. Or install "
-                               f"firmware {bundled} on {'it' if len(newer) == 1 else 'them'} (a downgrade, which takes a "
-                               f"few minutes per board; don't unplug the boards meanwhile), and then restart this "
-                               f"program.")
+        it = 'it' if len(newer) == 1 else 'them'
+        if can_install:
+            msg.setInformativeText(f"Usually it is better to get the newer software, which works with it. Or install "
+                                   f"firmware {bundled} on {it} (a downgrade, which takes a few minutes per board; "
+                                   f"don't unplug the boards meanwhile), and then restart this program.")
+        else:
+            msg.setInformativeText(f"Get the newer software, which works with it. (Installing firmware {bundled} on "
+                                   f"{it} is only offered when all boards could be set up completely, which didn't "
+                                   f"work this time: if you need it, check the USB power and connections, and restart "
+                                   f"this program.)")
         download_button = msg.addButton("Get the newer software", QMessageBox.AcceptRole)
-        downgrade_button = msg.addButton(f"Install firmware {bundled}", QMessageBox.DestructiveRole)
+        downgrade_button = msg.addButton(f"Install firmware {bundled}", QMessageBox.DestructiveRole) if can_install else None
         msg.addButton("Quit", QMessageBox.RejectRole)
         msg.exec_()
-        if msg.clickedButton() == downgrade_button:
+        if downgrade_button is not None and msg.clickedButton() == downgrade_button:
             self.update_firmware_on_boards(newer)
         elif msg.clickedButton() == download_button:
             import webbrowser
             webbrowser.open("https://github.com/drandyhaas/HaasoscopePro/releases")
-        return True
 
     def verify_firmware(self):
         from PyQt5.QtWidgets import QProgressDialog
