@@ -171,6 +171,23 @@ def autocalibration(main_window, num_events=100, board=None):
     main_window.autocalib_collector = AutocalibrationCollector(main_window, num_events, board)
 
 
+def shares_signal(y1, y2, half_sample_apart, min_correlation=0.8):
+    """
+    Whether the two boards of an oversampling pair hold the same signal, well above their noise: their samples move
+    together (correlation coefficient at least min_correlation, 0.8: a signal at least about twice the noise). With
+    noise alone (no input) the two boards' samples are not correlated. At the full rate the second board samples half
+    a sample after the first (half_sample_apart): there each sample of the first board is compared with the mean of
+    the second board's samples on either side of it, which are at the same time also for fast signals.
+    """
+    y1 = np.asarray(y1, dtype=float)
+    y2 = np.asarray(y2, dtype=float)
+    if half_sample_apart:
+        y1, y2 = y1[1:], 0.5 * (y2[:-1] + y2[1:])
+    if len(y1) < 3 or not (np.std(y1) > 0 and np.std(y2) > 0):
+        return False
+    return bool(np.corrcoef(y1, y2)[0, 1] >= min_correlation)
+
+
 def do_meanrms_calibration(main_window, doprint=False):
     """
     Calculates and applies DC offset and amplitude (RMS) corrections between the two boards of each oversampling pair.
@@ -196,8 +213,12 @@ def do_meanrms_calibration(main_window, doprint=False):
             #hline = self.main_window.plot_manager.otherlines['hline'].value()
             #xc1 = xf1[(xf1 > vline - fitwidth) & (xf1 < vline + fitwidth)]
             #xc2 = xf2[(xf2> vline - fitwidth) & (xf2 < vline + fitwidth)]
-            yc1 = yf1[(xf1 > vline - fitwidth) & (xf1 < vline + fitwidth)]
-            yc2 = yf2[(xf2 > vline - fitwidth) & (xf2 < vline + fitwidth)]
+            # (the same samples of both boards: the pair's two time axes are the same, see
+            # DataProcessor._apply_board_stabilizer, and so a sample of the first board is paired with the second
+            # board's sample taken with it)
+            in_window = (xf1 > vline - fitwidth) & (xf1 < vline + fitwidth)
+            yc1 = yf1[in_window]
+            yc2 = yf2[in_window]
 
             if len(yc1) < 10 or len(yc2) < 10:
                 #print("Mean/RMS calibration failed: not enough data in window.")
@@ -220,9 +241,11 @@ def do_meanrms_calibration(main_window, doprint=False):
             damping_factor = 0.1
             s.extrigboardmeancorrection[board_idx] += damping_factor * max(min(mean_cor,1),-1) # cap the correction just in case
 
-            # The correction to MULTIPLY the secondary data by is (primary / secondary)
+            # The correction to MULTIPLY the secondary data by is (primary / secondary). Only on a signal the two
+            # boards share: with noise alone it would follow the ratio of the boards' noise, and be wrong when a signal
+            # comes (until it settled again).
             #print("std_primary, std_secondary:",std_primary,std_secondary)
-            if std_primary > 0 and std_secondary > 0:
+            if std_primary > 0 and std_secondary > 0 and shares_signal(yc1, yc2, s.downsamplefactor == 1):
                 std_corr = std_primary / std_secondary
                 # Apply geometric damping for multiplicative correction
                 std_corr_damped = std_corr ** damping_factor  # Interpolate between 1.0 and std_corr
