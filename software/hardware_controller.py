@@ -867,19 +867,44 @@ class HardwareController:
             return False, "Firmware file not found."
 
         starttime = time.time()
+        usb = self.usbs[board_idx]
 
         # disable clkout on all boards
         for i in reversed(range(self.num_board)): clkout_ena(self.usbs[i], i, False)
         time.sleep(.1)
+        try:
+            return self._write_and_verify_firmware(usb, firmwarepath, verify_only, starttime, progress_callback)
+        except FlashError as e:
+            print(f"Firmware {'verification' if verify_only else 'update'} failed: {e}")
+            answering = flash_resync(usb)
+            if progress_callback:
+                progress_callback("Failed!", 100, 100)
+            if verify_only:
+                return False, f"Verification failed: {e}."
+            if not answering:
+                return False, (f"Firmware update failed: {e}, and the board no longer answers. Its flash memory is "
+                               f"only partly written, so the board can't start after it is powered off.")
+            return False, (f"Firmware update failed: {e}. The board still runs its old firmware, but its flash memory "
+                           f"is only partly written: try the update again now, before powering the board off.")
+        finally:
+            # reenable clkout for all but the last board
+            for i in range(self.num_board): clkout_ena(self.usbs[i], i, i<(self.num_board-1) )
 
+    FLASH_ERASE_TIMEOUT = 60  # seconds (a bulk erase takes about 5 s)
+
+    def _write_and_verify_firmware(self, usb, firmwarepath, verify_only, starttime, progress_callback):
+        """Erases and writes the firmware (unless verify_only), then reads it back. Returns (success, message); raises
+        FlashError if the board doesn't confirm a step."""
         if not verify_only:
             if progress_callback:
                 progress_callback("Erasing flash...", 0, 100)
             print("Erasing flash...")
-            flash_erase(self.usbs[board_idx])
+            flash_erase(usb)
             # Poll flash_busy and update progress
             busy_count = 0
-            while flash_busy(self.usbs[board_idx], doprint=False) > 0:
+            while flash_busy(usb, doprint=False) > 0:
+                if time.time() - starttime > self.FLASH_ERASE_TIMEOUT:
+                    raise FlashError(f"the flash was still busy erasing after {self.FLASH_ERASE_TIMEOUT} s")
                 time.sleep(.1)
                 busy_count += 1
                 if progress_callback and busy_count % 5 == 0:  # Update every 0.5 seconds
@@ -899,12 +924,11 @@ class HardwareController:
                     percent = int(100 * current / total)
                     progress_callback(f"Writing firmware... ({current}/{total} bytes)", percent, 100)
 
-            writtenbytes = flash_writeall_from_file(self.usbs[board_idx], firmwarepath,
-                                                    do_write=True, progress_callback=write_progress)
+            writtenbytes = flash_writeall_from_file(usb, firmwarepath, do_write=True, progress_callback=write_progress)
             print(f"Write took {time.time() - starttime:.3f} seconds total.")
         else:
             # For verify-only, just read the file
-            writtenbytes = flash_writeall_from_file(self.usbs[board_idx], firmwarepath, do_write=False)
+            writtenbytes = flash_writeall_from_file(usb, firmwarepath, do_write=False)
 
         # Verifying with progress
         if progress_callback:
@@ -916,10 +940,7 @@ class HardwareController:
                 percent = int(100 * current / total)
                 progress_callback(f"Verifying... (block {current}/{total})", percent, 100)
 
-        readbytes = flash_readall(self.usbs[board_idx], progress_callback=verify_progress)
-
-        # reanable clkout for all but the last board
-        for i in range(self.num_board): clkout_ena(self.usbs[i], i, i<(self.num_board-1) )
+        readbytes = flash_readall(usb, progress_callback=verify_progress)
 
         if writtenbytes == readbytes:
             print("Verified!")
@@ -928,13 +949,13 @@ class HardwareController:
             if verify_only:
                 return True, f"Verified! Update took {time.time() - starttime:.3f}s."
             else:
-                reload_firmware(self.usbs[board_idx])
+                reload_firmware(usb)
                 return True, f"Verified! Update took {time.time() - starttime:.3f}s. Restart software."
         else:
-            print("Verification failed!")
-            if progress_callback:
-                progress_callback("Verification failed!", 100, 100)
-            return False, "Verification failed!"
+            first = next((i for i, (w, r) in enumerate(zip(writtenbytes, readbytes)) if w != r),
+                         min(len(writtenbytes), len(readbytes)))
+            raise FlashError(f"the flash differs from the firmware file from byte {first} on"
+                             + (f" (read {len(readbytes)} of {len(writtenbytes)} bytes)" if len(readbytes) != len(writtenbytes) else ""))
 
     def force_split(self, board_idx, is_split):
         """Directly commands the clock splitter state."""

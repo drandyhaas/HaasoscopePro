@@ -20,6 +20,7 @@ on:
       - "software/requirements*.txt"
       - "software/HaasoscopeProQt.spec"
       - "software/test/smoke_test_package.py"
+      - "software/test/test_flash_update.py"
 
 permissions:
   contents: read
@@ -66,6 +67,9 @@ jobs:
               --target "$site" "$(grep '^numpy==' requirements-build.txt)" "$(grep '^scipy==' requirements-build.txt)"
           fi
           python -m pip list
+
+      - name: Test the firmware update against a fake board
+        run: python test/test_flash_update.py
 
       - name: Check the version numbers
         run: |

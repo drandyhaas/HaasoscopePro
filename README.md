@@ -32,7 +32,7 @@ See this [YouTube Playlist](https://www.youtube.com/playlist?list=PLB1iz3MRh5DiK
 
 To use a different branch, do <code>git pull && git checkout "branchname"</code>.
 For v30+ you can [download a release](https://github.com/drandyhaas/HaasoscopePro/releases) zip file for your platform (Windows, Mac, Linux).
-Then run the new software. At startup it offers to update boards that have older firmware than the one it works with (you can also do it any time with the "Update firmware" menu item); afterwards restart the software, and power cycle boards whose firmware was older than v29 (newer ones reload the firmware automatically). For a board with newer firmware, it offers to get the newer software, or to install its own firmware (a downgrade).
+Then run the new software. At startup it offers to update boards that have older firmware than the one it works with (you can also do it any time with the "Update firmware" menu item); afterwards restart the software, and power cycle boards whose firmware was older than v29 (newer ones reload the firmware automatically). For a board with newer firmware, it offers to get the newer software, or to install its own firmware (a downgrade). Don't unplug or power off a board while its firmware is being written: if an update fails partway, the board keeps running its old firmware, so try the update again before powering it off (a board whose flash memory is only partly written can't start up, and then needs its firmware loaded over JTAG, with coincidence.jic).
 The software also checks at startup whether a newer release is available, and offers to open its download page.
 
 ## Quick start for Windows / Mac (M1+) / Linux (Ubuntu)
