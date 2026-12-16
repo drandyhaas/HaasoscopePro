@@ -335,7 +335,10 @@ always @ (posedge clklvds) begin
                      lvdsout_trig_b = 1'b1; // and backwards
                      acqstate <= 8'd250; // fire trigger
                   end
-                  else acqstate <= 8'd242; // wait, then fire trigger
+                  else begin // wait, then fire trigger
+                     ram_address_triggered <= ram_wr_address - triggerToT_sync; // (242 adds the delay)
+                     acqstate <= 8'd242;
+                  end
                end
             end
             else begin
@@ -351,6 +354,13 @@ always @ (posedge clklvds) begin
          end
          else begin
             tot_counter<=0; // if we didn't pass, reset the counter
+            // and forget an earlier pass (one too short for the time over threshold), so that the trigger's time is
+            // taken from the pass that fires it: else the next trigger would be placed where the short pass was
+            downsamplemergingcounter_triggered <= -8'd1;
+            sample1_triggered <= 0;
+            sample2_triggered <= 0;
+            sample3_triggered <= 0;
+            sample4_triggered <= 0;
             
             // count how long we fail to pass the threshold for (but don't roll over)
             if (downsamplecounter[downsample_sync] && (downsamplemergingcounter==downsamplemerging_sync) && (trigger_holdoff_counter!=8'hff) ) trigger_holdoff_counter <= trigger_holdoff_counter + 8'd1;
@@ -404,7 +414,10 @@ always @ (posedge clklvds) begin
                lvdsout_trig_b = 1'b1; // tell the others backwards
                acqstate <= 8'd250; // fire trigger
             end
-            else acqstate <= 8'd242; // wait, then fire trigger
+            else begin // wait, then fire trigger
+               ram_address_triggered <= ram_wr_address - triggerToT_sync + extra_trigger_delay; // (242 adds the delay)
+               acqstate <= 8'd242;
+            end
          end
       end
    end
@@ -413,7 +426,10 @@ always @ (posedge clklvds) begin
       if (downsamplecounter[downsample_sync]) begin // && downsamplemergingcounter==downsamplemerging_sync
          if (downsamplemergingcounter==downsamplemergingcounter_triggered) begin
             if (trigger_delay_counter>=trigger_delay_sync) begin
-               ram_address_triggered <= ram_wr_address - triggerToT_sync + extra_trigger_delay; // remember where the trigger happened
+               // where the trigger happened, plus the delay in RAM words. (Not the address now, less the time over
+               // threshold: with downsample > 0 this clock can be in the trigger's group or the next one, depending on
+               // where in the group the trigger came, so the readout would jump by a RAM word from event to event.)
+               ram_address_triggered <= ram_address_triggered + trigger_delay_sync;
                lvdsout_trig = 1'b1; // tell the others, important to do this on the right downsamplemergingcounter
                lvdsout_trig_b = 1'b1; // and backwards
                acqstate <= 8'd250; // trigger
