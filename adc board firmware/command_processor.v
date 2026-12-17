@@ -893,9 +893,10 @@ pwm_generator fan_pwm_control (
    .pwm_out(fanon)
 );
 
-// make 12.5 MHz clock, for flash and RGB LEDs
+// make 12.5 MHz clock, for flash and RGB LEDs. (It's made from this module's clock, c2, not from clk50, as they hand data to
+// each other: on a board that takes its clock from the board before it over LVDS, c2 comes from that board's crystal.)
 reg clk_over_4_counter = 0;
-always @ (posedge clk50) begin
+always @ (posedge clk) begin
    if (clk_over_4_counter) clk_over_4 <= ~clk_over_4;
    clk_over_4_counter <= clk_over_4_counter + 1'b1;
 end

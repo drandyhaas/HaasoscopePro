@@ -397,6 +397,13 @@ set_instance_assignment -name IO_MAXIMUM_TOGGLE_RATE "0 MHz" -to "asmi:inst4|asm
 set_global_assignment -name SMART_RECOMPILE ON
 set_location_assignment PIN_E16 -to exttrigin
 set_location_assignment PIN_B15 -to auxout
+# (these go to pads that aren't connected on the board: pinned so that they don't move from build to build)
+set_location_assignment PIN_J7 -to debugout[10]
+set_location_assignment PIN_J5 -to boardin[4]
+set_location_assignment PIN_H10 -to spics[7]
+set_location_assignment PIN_B6 -to spimisos[4]
+set_location_assignment PIN_F11 -to spimisos[5]
+set_location_assignment PIN_H11 -to spimisos[7]
 set_global_assignment -name BDF_FILE coincidence.bdf
 set_global_assignment -name SDC_FILE coincidence.sdc
 set_global_assignment -name VERILOG_FILE command_processor.v
