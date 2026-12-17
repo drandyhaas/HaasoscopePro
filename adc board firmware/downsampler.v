@@ -206,7 +206,8 @@ always @ (posedge clklvds) begin
                     highressamplevalueavg0 <= highressamplevalueavg0+highressamplevalue[0];
                 end
             end
-            else begin
+            else if (downsamplecounter[downsample_sync]) begin // only when the samples move on (below): taken every
+                // clock, the newest sample of each RAM word was from the clock after the one before it, not 2^downsample after
                 lvdsbitsout[0 +:12] <= samplevalue2[0]; // every first bit of chan 0
             end
             if (downsamplecounter[downsample_sync]) begin
@@ -324,7 +325,7 @@ always @ (posedge clklvds) begin
                     highressamplevalueavg1 <= highressamplevalueavg1 + highressamplevalue[1];
                 end
             end
-            else begin
+            else if (downsamplecounter[downsample_sync]) begin // only when the samples move on (below), as for merging 40
                 lvdsbitsout[14*0  +:12] <= samplevalue2[ 0]; // every first bit of chan 0
                 lvdsbitsout[14*10 +:12] <= samplevalue2[10]; // every first bit of chan 1
             end
