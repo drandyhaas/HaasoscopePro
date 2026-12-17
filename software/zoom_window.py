@@ -444,7 +444,8 @@ class ZoomWindow(QtWidgets.QWidget):
 
             # Resample reference to match the stored doresamp setting for display
             # Use stored doresamp if available (for backward compatibility)
-            doresamp_to_use = ref_data.get('doresamp', self.state.doresamp[ch_idx])
+            if 'doresamp' in ref_data: doresamp_to_use = ref_data['doresamp']
+            else: doresamp_to_use = self.state.doresamp[ch_idx] if ch_idx < len(self.state.doresamp) else 0
             if doresamp_to_use > 1:
                 from scipy.signal import resample_poly, resample
                 import numpy as np

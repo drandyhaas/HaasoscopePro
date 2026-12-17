@@ -172,7 +172,14 @@ class HistoryWindow(QWidget):
                         'xydatainterleaved': data[f'xydatainterleaved_{i}'] if f'xydatainterleaved_{i}' in data.files else None
                     })
             else:
-                # Files saved before format 2 hold object arrays, which need pickle (only load files you trust)
+                # Files saved before format 2 hold object arrays, which need pickle: and a pickle in a file can run any
+                # code, so ask first
+                answer = QMessageBox.question(
+                    self, "Load History",
+                    "This history file is in the format of older versions of this program, which can hold program "
+                    "code that runs when the file is loaded.\n\nLoad it only if you made it yourself or trust where "
+                    "it came from. Load it?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+                if answer != QMessageBox.Yes: return
                 data = np.load(file_path, allow_pickle=True)
                 timestamps = data['timestamps']
                 xydata_list = data['xydata']

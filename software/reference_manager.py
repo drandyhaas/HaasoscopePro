@@ -81,8 +81,10 @@ def save_reference_lines(parent, reference_data, reference_visible, math_referen
         print(f"Error saving reference lines: {e}")
 
 
-def load_reference_lines(parent, reference_data, reference_visible, math_reference_data=None, math_reference_visible=None):
-    """Load reference waveforms from a file.
+def load_reference_lines(parent, reference_data, reference_visible, math_reference_data=None, math_reference_visible=None,
+                         num_channels=None):
+    """Load reference waveforms from a file. The references already there are replaced only once the file has been
+    read: a file that can't be read leaves them as they were.
 
     Args:
         parent: Parent widget for dialogs
@@ -90,6 +92,8 @@ def load_reference_lines(parent, reference_data, reference_visible, math_referen
         reference_visible: Dictionary to populate with visibility states
         math_reference_data: Dictionary to populate with math channel reference data
         math_reference_visible: Dictionary to populate with math channel visibility states
+        num_channels: The number of channels of this scope: references of channels it doesn't have (saved on a scope
+            with more boards) are left out
 
     Returns:
         bool: True if data was loaded successfully, False otherwise
@@ -110,64 +114,65 @@ def load_reference_lines(parent, reference_data, reference_visible, math_referen
         return False  # User cancelled
 
     try:
-        # Load the npz file
-        loaded = np.load(filename, allow_pickle=True)
+        # Read the whole file first. (Without pickle: reference files hold only plain arrays, and a pickle in a file
+        # could run any code.)
+        new_data, new_visible, new_math_data, new_math_visible = {}, {}, {}, {}
+        skipped = []
+        with np.load(filename, allow_pickle=False) as loaded:
+            # Get the list of channel indices (may not exist in older files)
+            channel_indices = loaded['channel_indices'] if 'channel_indices' in loaded else np.array([])
 
-        # Get the list of channel indices (may not exist in older files)
-        channel_indices = loaded.get('channel_indices', np.array([]))
-
-        # Clear existing reference data
-        reference_data.clear()
-
-        # Load each regular channel's data
-        for channel_idx in channel_indices:
-            channel_idx = int(channel_idx)  # Convert from numpy int
-            x_key = f'ch{channel_idx}_x'
-            y_key = f'ch{channel_idx}_y'
-            visible_key = f'ch{channel_idx}_visible'
-
-            if x_key in loaded and y_key in loaded:
-                reference_data[channel_idx] = {
-                    'x_ns': loaded[x_key],
-                    'y': loaded[y_key]
-                }
-
-                # Restore visibility state
-                if visible_key in loaded:
-                    reference_visible[channel_idx] = bool(loaded[visible_key])
-                else:
-                    reference_visible[channel_idx] = True
-
-        # Load math channel references if provided and present in file
-        math_count = 0
-        if math_reference_data is not None and 'math_channel_names' in loaded:
-            # Clear existing math reference data
-            math_reference_data.clear()
-
-            math_channel_names = loaded['math_channel_names']
-            for math_name in math_channel_names:
-                math_name = str(math_name)  # Convert from numpy string
-                x_key = f'math_{math_name}_x'
-                y_key = f'math_{math_name}_y'
-                visible_key = f'math_{math_name}_visible'
+            # Load each regular channel's data
+            for channel_idx in channel_indices:
+                channel_idx = int(channel_idx)  # Convert from numpy int
+                x_key = f'ch{channel_idx}_x'
+                y_key = f'ch{channel_idx}_y'
+                visible_key = f'ch{channel_idx}_visible'
 
                 if x_key in loaded and y_key in loaded:
-                    math_reference_data[math_name] = {
+                    if channel_idx < 0 or (num_channels is not None and channel_idx >= num_channels):
+                        skipped.append(channel_idx + 1)
+                        continue
+                    new_data[channel_idx] = {
                         'x_ns': loaded[x_key],
                         'y': loaded[y_key]
                     }
-                    math_count += 1
-
                     # Restore visibility state
-                    if math_reference_visible is not None:
-                        if visible_key in loaded:
-                            math_reference_visible[math_name] = bool(loaded[visible_key])
-                        else:
-                            math_reference_visible[math_name] = True
+                    new_visible[channel_idx] = bool(loaded[visible_key]) if visible_key in loaded else True
 
-        total_count = len(channel_indices) + math_count
+            # Load math channel references if provided and present in file
+            if math_reference_data is not None and 'math_channel_names' in loaded:
+                for math_name in loaded['math_channel_names']:
+                    math_name = str(math_name)  # Convert from numpy string
+                    x_key = f'math_{math_name}_x'
+                    y_key = f'math_{math_name}_y'
+                    visible_key = f'math_{math_name}_visible'
+
+                    if x_key in loaded and y_key in loaded:
+                        new_math_data[math_name] = {
+                            'x_ns': loaded[x_key],
+                            'y': loaded[y_key]
+                        }
+                        # Restore visibility state
+                        new_math_visible[math_name] = bool(loaded[visible_key]) if visible_key in loaded else True
+
+        # Then replace the references that were there
+        reference_data.clear()
+        reference_data.update(new_data)
+        reference_visible.update(new_visible)
+        if math_reference_data is not None and new_math_data:
+            math_reference_data.clear()
+            math_reference_data.update(new_math_data)
+            if math_reference_visible is not None:
+                math_reference_visible.update(new_math_visible)
+
+        total_count = len(new_data) + len(new_math_data)
         print(f"Reference lines loaded from {filename}")
-        QMessageBox.information(parent, "Load Successful", f"Loaded {total_count} reference line(s) from:\n{filename}")
+        message = f"Loaded {total_count} reference line(s) from:\n{filename}"
+        if skipped:
+            message += (f"\n\nLeft out the references of channel(s) {', '.join(map(str, skipped))}, which this scope "
+                        f"doesn't have.")
+        QMessageBox.information(parent, "Load Successful", message)
 
         return True
 

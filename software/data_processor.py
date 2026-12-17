@@ -325,6 +325,39 @@ def lvds_coarse_words(state, board_idx):
     return int(8 * state.lvdstrigdelay[board_idx] / 40 / state.downsamplefactor)
 
 
+def readout_lengths(state, tot, coarse):
+    """
+    The numbers that place a board's event in its RAM (1024 words, written in a circle), in RAM words:
+    (preoffset, prelength, postlength).
+    - The firmware fires a trigger tot words (the time over threshold) after the edge crossed, and takes the trigger
+      to be where it crossed: tot words back. (A forced capture, and an externally triggered board, which gets the
+      triggering board's tot, also step tot words back from where they fire.)
+    - The readout starts preoffset words before the trigger: the trigger position, triggershift, and for an externally
+      triggered board the coarse words that make up for the LVDS trigger's delay (lvds_coarse_words).
+    - After it is armed, the board writes prelength words before it takes a trigger, and after it fires, postlength
+      words before it stops.
+    So prelength and postlength count tot and coarse too, else a trigger that comes right away (a forced capture, as
+    in the LVDS phase calibration, or an external one) is read out with words left from the event before at its
+    start, and at full depth the end of the event overwrites its start.
+    The board writes the tot words after the trigger whatever postlength is (it only fires after them), so an event
+    fits in the RAM only if preoffset + tot <= RAM_WORDS_USABLE (see readout_fits).
+    """
+    preoffset = state.triggerpos + state.triggershift + coarse
+    prelength = max(0, state.triggerpos + 5 + tot + coarse)
+    postlength = max(0, state.expect_samples + state.expect_samples_extra - state.triggerpos + 1 - tot - coarse)
+    return preoffset, prelength, postlength
+
+
+# The RAM's 1024 words, less the 3 the board writes after the time over threshold before it has fired
+RAM_WORDS_USABLE = 1021
+
+
+def readout_fits(preoffset, tot):
+    """Whether an event with this readout offset and time over threshold fits in the board's RAM (see
+    readout_lengths): if not, the start of the event is overwritten by its end."""
+    return preoffset + tot <= RAM_WORDS_USABLE
+
+
 def interleaving_doubles_rate(state, board_idx):
     """
     Whether board_idx's oversampling pair is drawn interleaved at twice the sample rate. Only at the full rate: the

@@ -306,9 +306,11 @@ def adf4350(usb, freq: float, phase: Union[int, None], r_counter: int = 1,
     set_spi_mode(usb, 0)
 
 
-def setupboard(usb, dopattern: int, twochannel: bool, dooverrange: bool, do1v: bool = False) -> bool:
+def setupboard(usb, dopattern: int, twochannel: bool, dooverrange: bool, do1v: bool = False, tad: int = 0) -> bool:
     """
-    Performs the initial configuration of the ADC and front-end amplifiers.
+    Performs the initial configuration of the ADC and front-end amplifiers. tad is the board's ADC aperture delay
+    setting (state.tad), written here while the ADC is being configured, so that reconfiguring a board (a setup load,
+    a channel-mode change) keeps it.
     """
     #setfan(usb, True)
     set_spi_mode(usb, 0)
@@ -331,7 +333,7 @@ def setupboard(usb, dopattern: int, twochannel: bool, dooverrange: bool, do1v: b
     spicommand(usb, "LCTRL", 0x02, 0x04, 0x0a, False)  # 2's complement
     spicommand(usb, "PAT_SEL", 0x02, 0x05, 0x02, False)  # ADC samples, not the test pattern (used during LVDS phase calibration)
     swapinputs(usb, False, insetup=True)  # Default to un-swapped inputs
-    spicommand(usb, "TAD", 0x02, 0xB6, 0, False)  # Default TAD (ADC timing)
+    spicommand(usb, "TAD", 0x02, 0xB6, abs(tad), False)  # TAD (ADC timing), see HardwareController.set_tad
 
     # --- ADC Full-Scale Range ---
     if do1v:
