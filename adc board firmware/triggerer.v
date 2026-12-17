@@ -82,8 +82,10 @@ reg [3:0]   auxoutselector_sync = 0;
 reg [ 7:0]  channeltype_sync = 0;
 reg [7:0]   downsamplemerging_sync = 0;
 reg [4:0]   downsample_sync = 0;
-reg         triggerlive_sync = 0;
-reg         didreadout_sync = 0;
+// (from the command processor on the 50 MHz clock, whose phase against this one the LVDS calibration moves: they change
+// as they're read, so they go through two flip-flops)
+reg         triggerlive_sync1 = 0, triggerlive_sync = 0;
+reg         didreadout_sync1 = 0, didreadout_sync = 0;
 // The SMA trigger input, one clock after it is caught in [0], ..., four clocks after in [3] and five in [4]. The
 // trigger uses [3] (and [4] as the clock before): three clocks later than the input is caught, which is about when the
 // ADC's samples of that moment reach the triggerer (and are written to RAM). So the trigger's RAM address holds the
@@ -133,11 +135,13 @@ assign auxout =
 integer i, j;
 always @ (posedge clklvds) begin
    
-   triggerlive_sync       <= triggerlive;
+   triggerlive_sync1      <= triggerlive;
+   triggerlive_sync       <= triggerlive_sync1;
    lengthtotake_sync      <= lengthtotake;
    prelengthtotake_sync   <= prelengthtotake;
    triggertype_sync       <= triggertype;
-   didreadout_sync        <= didreadout;
+   didreadout_sync1       <= didreadout;
+   didreadout_sync        <= didreadout_sync1;
    lowerthresh_sync       <= lowerthresh[11:0];   // Lower 12 bits = threshold
    upperthresh_sync       <= upperthresh[11:0];   // Lower 12 bits = threshold
    lowerthresh2_sync      <= lowerthresh[23:12];  // Upper 12 bits = threshold2
