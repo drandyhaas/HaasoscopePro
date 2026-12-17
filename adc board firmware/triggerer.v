@@ -446,7 +446,12 @@ always @ (posedge clklvds) begin
    end
 
    242 : begin // wait before actually firing edge trigger, if trigger_delay>0
-      if (downsamplecounter[downsample_sync]) begin // && downsamplemergingcounter==downsamplemerging_sync
+      // Start over if the trigger type changed (as the other waiting states do), or if the merging was lowered below
+      // the trigger's place in its group (downsamplemergingcounter_triggered): the counter now only counts up to the
+      // new merging, so that place never comes again, and the board would wait here for good.
+      if (current_active_trigger_type != triggertype_sync ||
+          downsamplemergingcounter_triggered > downsamplemerging_sync) acqstate <= 8'd0;
+      else if (downsamplecounter[downsample_sync]) begin // && downsamplemergingcounter==downsamplemerging_sync
          if (downsamplemergingcounter==downsamplemergingcounter_triggered) begin
             if (trigger_delay_counter>=trigger_delay_sync) begin
                // where the trigger happened, plus the delay in RAM words. (Not the address now, less the time over

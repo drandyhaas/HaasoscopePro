@@ -19,3 +19,5 @@ downsampler_equiv_tb.vvp
 downsampler_equiv_tb.log
 readout_window_plan.txt
 readout_window_tb.vvp
+triggerer_delay_tb.vvp
+triggerer_delay_tb.log
