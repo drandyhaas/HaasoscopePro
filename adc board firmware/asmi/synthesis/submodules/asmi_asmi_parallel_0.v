@@ -1,28 +1,28 @@
-//altasmi_parallel CBX_AUTO_BLACKBOX="ALL" CBX_SINGLE_OUTPUT_FILE="ON" DATA_WIDTH="STANDARD" DEVICE_FAMILY="Cyclone IV E" ENABLE_SIM="FALSE" EPCS_TYPE="EPCS16" FLASH_RSTPIN="FALSE" PAGE_SIZE=1 PORT_BULK_ERASE="PORT_USED" PORT_DIE_ERASE="PORT_UNUSED" PORT_EN4B_ADDR="PORT_UNUSED" PORT_EX4B_ADDR="PORT_UNUSED" PORT_FAST_READ="PORT_UNUSED" PORT_ILLEGAL_ERASE="PORT_USED" PORT_ILLEGAL_WRITE="PORT_USED" PORT_RDID_OUT="PORT_UNUSED" PORT_READ_ADDRESS="PORT_UNUSED" PORT_READ_DUMMYCLK="PORT_UNUSED" PORT_READ_RDID="PORT_UNUSED" PORT_READ_SID="PORT_UNUSED" PORT_READ_STATUS="PORT_UNUSED" PORT_SECTOR_ERASE="PORT_UNUSED" PORT_SECTOR_PROTECT="PORT_UNUSED" PORT_SHIFT_BYTES="PORT_UNUSED" PORT_WREN="PORT_UNUSED" PORT_WRITE="PORT_USED" USE_ASMIBLOCK="ON" USE_EAB="ON" WRITE_DUMMY_CLK=0 addr bulk_erase busy clkin data_valid datain dataout illegal_erase illegal_write rden read reset write INTENDED_DEVICE_FAMILY="Cyclone IV E" ALTERA_INTERNAL_OPTIONS=SUPPRESS_DA_RULE_INTERNAL=C106
-//VERSION_BEGIN 24.1 cbx_a_gray2bin 2025:03:05:20:03:09:SC cbx_a_graycounter 2025:03:05:20:03:09:SC cbx_altasmi_parallel 2025:03:05:20:03:09:SC cbx_altdpram 2025:03:05:20:03:09:SC cbx_altera_counter 2025:03:05:20:03:09:SC cbx_altera_syncram 2025:03:05:20:03:09:SC cbx_altera_syncram_nd_impl 2025:03:05:20:03:09:SC cbx_altsyncram 2025:03:05:20:03:09:SC cbx_arriav 2025:03:05:20:03:09:SC cbx_cyclone 2025:03:05:20:03:09:SC cbx_cycloneii 2025:03:05:20:03:09:SC cbx_fifo_common 2025:03:05:20:03:09:SC cbx_lpm_add_sub 2025:03:05:20:03:09:SC cbx_lpm_compare 2025:03:05:20:03:09:SC cbx_lpm_counter 2025:03:05:20:03:09:SC cbx_lpm_decode 2025:03:05:20:03:09:SC cbx_lpm_mux 2025:03:05:20:03:09:SC cbx_mgl 2025:03:05:20:10:25:SC cbx_nadder 2025:03:05:20:03:09:SC cbx_nightfury 2025:03:05:20:03:09:SC cbx_scfifo 2025:03:05:20:03:09:SC cbx_stratix 2025:03:05:20:03:09:SC cbx_stratixii 2025:03:05:20:03:09:SC cbx_stratixiii 2025:03:05:20:03:09:SC cbx_stratixv 2025:03:05:20:03:09:SC cbx_util_mgl 2025:03:05:20:03:09:SC cbx_zippleback 2025:03:05:20:03:09:SC  VERSION_END
+//altasmi_parallel CBX_AUTO_BLACKBOX="ALL" CBX_SINGLE_OUTPUT_FILE="ON" DATA_WIDTH="STANDARD" DEVICE_FAMILY="Cyclone IV E" ENABLE_SIM="FALSE" EPCS_TYPE="EPCS16" FLASH_RSTPIN="FALSE" PAGE_SIZE=1 PORT_BULK_ERASE="PORT_USED" PORT_DIE_ERASE="PORT_UNUSED" PORT_EN4B_ADDR="PORT_UNUSED" PORT_EX4B_ADDR="PORT_UNUSED" PORT_FAST_READ="PORT_UNUSED" PORT_ILLEGAL_ERASE="PORT_USED" PORT_ILLEGAL_WRITE="PORT_USED" PORT_RDID_OUT="PORT_UNUSED" PORT_READ_ADDRESS="PORT_UNUSED" PORT_READ_DUMMYCLK="PORT_UNUSED" PORT_READ_RDID="PORT_UNUSED" PORT_READ_SID="PORT_UNUSED" PORT_READ_STATUS="PORT_UNUSED" PORT_SECTOR_ERASE="PORT_USED" PORT_SECTOR_PROTECT="PORT_UNUSED" PORT_SHIFT_BYTES="PORT_UNUSED" PORT_WREN="PORT_UNUSED" PORT_WRITE="PORT_USED" USE_ASMIBLOCK="ON" USE_EAB="ON" WRITE_DUMMY_CLK=0 addr bulk_erase busy clkin data_valid datain dataout illegal_erase illegal_write rden read reset sector_erase write INTENDED_DEVICE_FAMILY="Cyclone IV E" ALTERA_INTERNAL_OPTIONS=SUPPRESS_DA_RULE_INTERNAL=C106
+//VERSION_BEGIN 23.1 cbx_a_gray2bin 2024:05:14:17:57:37:SC cbx_a_graycounter 2024:05:14:17:57:37:SC cbx_altasmi_parallel 2024:05:14:17:57:37:SC cbx_altdpram 2024:05:14:17:57:37:SC cbx_altera_counter 2024:05:14:17:57:38:SC cbx_altera_syncram 2024:05:14:17:57:38:SC cbx_altera_syncram_nd_impl 2024:05:14:17:57:38:SC cbx_altsyncram 2024:05:14:17:57:38:SC cbx_arriav 2024:05:14:17:57:38:SC cbx_cyclone 2024:05:14:17:57:38:SC cbx_cycloneii 2024:05:14:17:57:38:SC cbx_fifo_common 2024:05:14:17:57:38:SC cbx_lpm_add_sub 2024:05:14:17:57:38:SC cbx_lpm_compare 2024:05:14:17:57:38:SC cbx_lpm_counter 2024:05:14:17:57:37:SC cbx_lpm_decode 2024:05:14:17:57:37:SC cbx_lpm_mux 2024:05:14:17:57:37:SC cbx_mgl 2024:05:14:17:57:46:SC cbx_nadder 2024:05:14:17:57:38:SC cbx_nightfury 2024:05:14:17:57:37:SC cbx_scfifo 2024:05:14:17:57:38:SC cbx_stratix 2024:05:14:17:57:38:SC cbx_stratixii 2024:05:14:17:57:38:SC cbx_stratixiii 2024:05:14:17:57:38:SC cbx_stratixv 2024:05:14:17:57:38:SC cbx_util_mgl 2024:05:14:17:57:38:SC cbx_zippleback 2024:05:14:17:57:38:SC  VERSION_END
 // synthesis VERILOG_INPUT_VERSION VERILOG_2001
 // altera message_off 10463
 
 
 
-// Copyright (C) 2025  Altera Corporation. All rights reserved.
-//  Your use of Altera Corporation's design tools, logic functions 
+// Copyright (C) 2024  Intel Corporation. All rights reserved.
+//  Your use of Intel Corporation's design tools, logic functions 
 //  and other software and tools, and any partner logic 
 //  functions, and any output files from any of the foregoing 
 //  (including device programming or simulation files), and any 
 //  associated documentation or information are expressly subject 
-//  to the terms and conditions of the Altera Program License 
-//  Subscription Agreement, the Altera Quartus Prime License Agreement,
-//  the Altera IP License Agreement, or other applicable license
+//  to the terms and conditions of the Intel Program License 
+//  Subscription Agreement, the Intel Quartus Prime License Agreement,
+//  the Intel FPGA IP License Agreement, or other applicable license
 //  agreement, including, without limitation, that your use is for
 //  the sole purpose of programming logic devices manufactured by
-//  Altera and sold by Altera or its authorized distributors.  Please
-//  refer to the Altera Software License Subscription Agreements 
-//  on the Quartus Prime software download page.
+//  Intel and sold by Intel or its authorized distributors.  Please
+//  refer to the applicable agreement for further details, at
+//  https://fpgasoftware.intel.com/eula.
 
 
 
-//synthesis_resources = a_graycounter 4 cycloneive_asmiblock 1 lut 27 mux21 1 reg 97 
+//synthesis_resources = a_graycounter 4 cycloneive_asmiblock 1 lut 27 mux21 1 reg 98 
 //synopsys translate_off
 `timescale 1 ps / 1 ps
 //synopsys translate_on
@@ -41,6 +41,7 @@ module  asmi_asmi_parallel_0
 	rden,
 	read,
 	reset,
+	sector_erase,
 	write) /* synthesis synthesis_clearbox=1 */;
 	input   [23:0]  addr;
 	input   bulk_erase;
@@ -54,6 +55,7 @@ module  asmi_asmi_parallel_0
 	input   rden;
 	input   read;
 	input   reset;
+	input   sector_erase;
 	input   write;
 `ifndef ALTERA_RESERVED_QIS
 // synopsys translate_off
@@ -62,6 +64,7 @@ module  asmi_asmi_parallel_0
 	tri0   [7:0]  datain;
 	tri0   read;
 	tri0   reset;
+	tri0   sector_erase;
 	tri0   write;
 `ifndef ALTERA_RESERVED_QIS
 // synopsys translate_on
@@ -117,6 +120,8 @@ module  asmi_asmi_parallel_0
 	wire	[7:0]	wire_read_dout_reg_ena;
 	reg	read_reg;
 	wire	wire_read_reg_ena;
+	reg	sec_erase_reg;
+	wire	wire_sec_erase_reg_ena;
 	reg	shift_op_reg;
 	reg	stage2_reg;
 	reg	stage3_dly_reg;
@@ -954,6 +959,17 @@ module  asmi_asmi_parallel_0
 		wire_read_reg_ena = (((~ busy_wire) & rden_wire) | clr_read_wire);
 	// synopsys translate_off
 	initial
+		sec_erase_reg = 0;
+	// synopsys translate_on
+	always @ ( posedge clkin_wire or  posedge reset)
+		if (reset == 1'b1) sec_erase_reg <= 1'b0;
+		else if  (wire_sec_erase_reg_ena == 1'b1) 
+			if (clr_write_wire == 1'b1) sec_erase_reg <= 1'b0;
+			else  sec_erase_reg <= sector_erase;
+	assign
+		wire_sec_erase_reg_ena = (((~ busy_wire) & wren_wire) | clr_write_wire);
+	// synopsys translate_off
+	initial
 		shift_op_reg = 0;
 	// synopsys translate_on
 	always @ ( posedge clkin_wire or  posedge reset)
@@ -1170,7 +1186,7 @@ module  asmi_asmi_parallel_0
 		do_read_sid = 1'b0,
 		do_read_stat = ((((((((((~ do_read_nonvolatile) & (~ read_rdid_wire)) & (~ read_sid_wire)) & (~ sec_protect_wire)) & (~ (read_wire | fast_read_wire))) & (~ write_wire)) & read_status_wire) | do_write_rstat) | do_sprot_rstat) | do_write_volatile_rstat),
 		do_read_volatile = 1'b0,
-		do_sec_erase = 1'b0,
+		do_sec_erase = ((((((((~ do_read_nonvolatile) & (~ read_rdid_wire)) & (~ read_sid_wire)) & (~ sec_protect_wire)) & (~ (read_wire | fast_read_wire))) & (~ write_wire)) & (~ read_status_wire)) & sec_erase_wire),
 		do_sec_prot = 1'b0,
 		do_secprot_wren = 1'b0,
 		do_sprot_polling = 1'b0,
@@ -1238,11 +1254,11 @@ module  asmi_asmi_parallel_0
 		rstat_opcode = 8'b00000101,
 		scein_wire = (~ ncs_reg),
 		sdoin_wire = to_sdoin_wire,
-		sec_erase_wire = 1'b0,
+		sec_erase_wire = sec_erase_reg,
 		sec_protect_wire = 1'b0,
 		secprot_opcode = {8{1'b0}},
 		secprot_sdoin = 1'b0,
-		serase_opcode = {8{1'b0}},
+		serase_opcode = 8'b11011000,
 		shift_opcode = shift_op_reg,
 		shift_opdata = stage2_wire,
 		shift_pgwr_data = 1'b0,

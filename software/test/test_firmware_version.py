@@ -38,8 +38,10 @@ def test_firmware_version_matches_source():
 
 
 def test_firmware_file_present():
-    rpd = os.path.join(SOFTWARE_DIR, "..", "adc board firmware", "output_files", "coincidence_auto.rpd")
-    assert os.path.getsize(rpd) > 100000, f"{rpd} is missing or too small"
+    # the factory image, and the application image (the same firmware, compressed; see board.APP_START)
+    for name in ("coincidence_auto.rpd", "coincidence_compressed_auto.rpd"):
+        rpd = os.path.join(SOFTWARE_DIR, "..", "adc board firmware", "output_files", name)
+        assert os.path.getsize(rpd) > 100000, f"{rpd} is missing or too small"
 
 
 if __name__ == "__main__":

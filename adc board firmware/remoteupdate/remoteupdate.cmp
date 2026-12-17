@@ -8,7 +8,9 @@
 			read_source : in  std_logic_vector(1 downto 0)  := (others => 'X'); -- read_source
 			reconfig    : in  std_logic                     := 'X';             -- reconfig
 			reset       : in  std_logic                     := 'X';             -- reset
-			reset_timer : in  std_logic                     := 'X'              -- reset_timer
+			reset_timer : in  std_logic                     := 'X';             -- reset_timer
+			write_param : in  std_logic                     := 'X';             -- write_param
+			data_in     : in  std_logic_vector(23 downto 0) := (others => 'X')  -- data_in
 		);
 	end component remoteupdate;
 

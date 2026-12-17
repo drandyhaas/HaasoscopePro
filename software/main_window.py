@@ -2665,6 +2665,7 @@ class MainWindow(TemplateBaseClass):
         s = self.state
         bundled = s.firmware_in_software
         older = [b for b in range(s.num_board) if 0 <= s.firmwareversion[b] < bundled]
+        self.offer_firmware_reinstall(skip=older)
         if not older:
             return
         try:
@@ -2698,6 +2699,27 @@ class MainWindow(TemplateBaseClass):
                     f.write(f"{bundled}\n")
             except OSError as e:
                 print(f"Could not save the skipped firmware version: {e}")
+
+    def offer_firmware_reinstall(self, skip=()):
+        """At startup: if a board (other than those in skip) runs its backup firmware because its main firmware is
+        missing or didn't start (see board.BootStatus), says so, and offers to install the firmware again."""
+        status = self.controller.boot_status
+        failed = [b for b in range(self.state.num_board) if b not in skip and status[b] is not None
+                  and status[b].application_failed]
+        if not failed:
+            return
+        msg = QMessageBox(self)
+        msg.setIcon(QMessageBox.Warning)
+        msg.setWindowTitle("Backup Firmware Running")
+        msg.setText("\n".join(f"Board {b} {status[b].describe()}." for b in failed))
+        msg.setInformativeText(f"{'It works' if len(failed) == 1 else 'They work'} as it is. Install the firmware "
+                               f"(firmware {self.state.firmware_in_software}) again now? This takes a minute or two "
+                               f"per board. Don't unplug the boards meanwhile. Afterwards, restart this program.")
+        install_button = msg.addButton("Install", QMessageBox.AcceptRole)
+        msg.addButton("Later", QMessageBox.RejectRole)
+        msg.exec_()
+        if msg.clickedButton() == install_button:
+            self.update_firmware_on_boards(failed)
 
     def boards_with_newer_firmware(self):
         """The boards whose firmware is newer than the one this software works with (state.firmware_in_software).
