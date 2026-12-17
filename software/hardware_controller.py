@@ -1050,6 +1050,13 @@ class HardwareController:
         except FlashError as e:
             print(f"Board {board_idx}: {e}")
             return None, waited
+        if status.watchdog_on:  # (the watchdog would restart the backup firmware in the middle of the setup or later)
+            print(f"Board {board_idx} {status.describe()}: restarting it")
+            waited = True
+            status = self.start_main_firmware(usb, reload_now=True)
+            if status is None:
+                print(f"Board {board_idx} didn't answer after its restart")
+                return None, waited
         if status.two_images:
             print(f"Board {board_idx} {status.describe()}")
         return status, waited
@@ -1149,7 +1156,51 @@ class HardwareController:
             raise
         print("Verified!")
         reload_firmware(usb)
-        return True, f"Verified! Update took {time.time() - starttime:.3f}s. Restart software."
+        return True, f"Verified! Update took {time.time() - starttime:.3f}s. Restart software." + self._start_application(usb)
+
+    APP_START_TIMEOUT = 6  # seconds: a reload, the backup firmware's second, and loading the main firmware
+
+    def start_main_firmware(self, usb, reload_now=False):
+        """Waits until a board runs its main firmware with the FPGA's watchdog off (after a reload, the backup firmware
+        starts it after a second), having the board reload (2,19) first if reload_now. If the backup firmware runs and
+        doesn't start it, or the main firmware runs with the watchdog on, has the board reload once (more): both
+        happen after the update from firmware with one image, which loads the new firmware without the backup firmware's
+        settings (on one board the watchdog then ran out after half a second, the next time after some seconds). Returns
+        the board's last boot status (BootStatus), or None if it didn't answer."""
+        status, reloaded = None, reload_now
+        if reload_now:
+            reload_firmware(usb)
+        deadline = time.time() + self.APP_START_TIMEOUT
+        while time.time() < deadline:
+            time.sleep(0.3)
+            if not flash_resync(usb):  # (the board doesn't answer while it reconfigures)
+                continue
+            try:
+                status = boot_status(usb)
+            except FlashError:
+                continue
+            if not status.two_images or status.refused or status.stay or (status.application and not status.watchdog_on):
+                break
+            if status.pending:
+                continue
+            if reloaded:
+                break
+            print(f"The board {status.describe()}: restarting it")
+            reload_firmware(usb)
+            reloaded = True
+        return status
+
+    def _start_application(self, usb):
+        """After the reload at the end of an update: see start_main_firmware. Returns "" if the main firmware runs (or
+        the board's firmware has one image), else a sentence for the update's message."""
+        status = self.start_main_firmware(usb)
+        if status is None:
+            print("The board didn't answer after loading its new firmware")
+            return " The board didn't answer after loading it: power it off and on."
+        print(f"The board {status.describe()}")
+        if not status.two_images or (status.application and not status.watchdog_on):
+            return ""
+        return f" But the board {status.describe()}."
 
     def _write_and_verify_application(self, usb, applicationpath, verify_only, starttime, progress_callback):
         """For a board whose firmware has two images: erases the marker and the application image's sectors, writes the
@@ -1182,7 +1233,7 @@ class HardwareController:
             raise
         print("Verified!")
         reload_firmware(usb)
-        return True, f"Verified! Update took {time.time() - starttime:.3f}s. Restart software."
+        return True, f"Verified! Update took {time.time() - starttime:.3f}s. Restart software." + self._start_application(usb)
 
     def _write_and_check(self, usb, path, address, verify_only, progress_callback, name):
         """Writes the file at path to the flash from address on (unless verify_only), and reads it back. Raises

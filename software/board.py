@@ -73,12 +73,22 @@ class BootStatus:
         self.stay = bool(word >> 26 & 1)         # asked to stay in the factory image (2,24,1)
         self.pending = bool(word >> 25 & 1)      # the factory image starts the application image in a moment
         self.factory_writable = bool(word >> 24 & 1)  # (after a bulk erase)
+        self.mode = word >> 22 & 3               # the FPGA's: 0 factory image, 1 application image, 3 application
+        # image with the FPGA's watchdog on (see watchdog_on)
         self.refused = bool(word >> 21 & 1)      # the FPGA didn't take the application image's start settings, so
         # the factory image didn't start it (and won't until the next power-up); what it read back:
         self.readback_watchdog = bool(word >> 15 & 1)  # (must be off)
         self.readback_address = (word & 0x7FFF) << 8   # (must be APP_START)
         self.reason = word >> 16 & 0x1F          # why the factory image was started: bit 0 reloaded (2,19), 1
         # watchdog, 2 nSTATUS (no or bad application image), 3 CRC error, 4 the nCONFIG button or JTAG; 0 power-up
+
+    @property
+    def watchdog_on(self) -> bool:
+        """The application image runs, but with the FPGA's watchdog on: the FPGA then restarts the factory image within
+        seconds, which stays in it (reason 2). The factory image always turns the watchdog off when it starts the
+        application image; the FPGA turns it on when firmware with one image loads the new firmware, after the update
+        from such firmware. A reload (2,19) starts the application image again, through the factory image."""
+        return self.two_images and self.application and self.mode == 3
 
     @property
     def application_failed(self) -> bool:
@@ -92,6 +102,9 @@ class BootStatus:
             return "has firmware with one image (no backup)"
         if not self.known or not self.ok:
             return "runs firmware with a backup, but which of its images runs is unknown (no answer from the FPGA)"
+        if self.watchdog_on:
+            return ("runs its main firmware, but with its FPGA's watchdog on, which restarts its backup firmware in a "
+                    "few seconds (it has to be restarted once)")
         if self.application:
             return "runs its main firmware (and has a backup)"
         if self.refused:

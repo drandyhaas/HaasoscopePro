@@ -36,12 +36,17 @@ class FakeBoard:
     corrupt_at (this address reads back wrong)."""
 
     def __init__(self, fail_writes=(), short_send_at=None, dead_after=None, corrupt_at=None, two_images=False,
-                 application=True, reason=0, version=33):
+                 application=True, reason=0, version=33, app_fails=False, after_one_image="watchdog"):
         self.flash = bytearray(b"\xff" * (2 ** 21))
         self.two_images = two_images
         self.application = application
         self.reason = reason
         self.version = version
+        self.app_fails = app_fails  # (the application image doesn't load after a reload: CRC error)
+        self.watchdog_on = False    # (the application image runs with the FPGA's watchdog on)
+        self.after_one_image = after_one_image  # what a board did after the update from firmware with one image:
+        # "watchdog" (the new firmware ran with the watchdog on) or "ran_out" (the watchdog had already restarted the
+        # factory image, which stayed, with reason 2)
         self.unlocked = False      # (a bulk erase was done)
         self.sectors_erased = []
         self.writes = 0            # flash writes done, and when the marker's first byte and the last byte below it were
@@ -55,6 +60,7 @@ class FakeBoard:
         self.corrupt_at = corrupt_at
         self.dead = False
         self.reloaded = False
+        self.reloads = 0
         self.erased = False
         self.clkswitch = 0
         self._recv_timeout = 1000
@@ -133,13 +139,28 @@ class FakeBoard:
                 self.reply(self.version)
             elif c[1] == 24 and self.two_images:  # boot status
                 marker = self.flash[board.MARKER_ADDR:board.MARKER_ADDR + 4] == board.MARKER
+                mode = (3 if self.watchdog_on else 1) if self.application else 0
                 self.reply(1 << 31 | 1 << 30 | 1 << 29 | self.application << 28 | marker << 27 | self.unlocked << 24
-                           | (0 if self.application else 0) << 22 | (0 if self.application else self.reason) << 16)
+                           | mode << 22 | (0 if self.application else self.reason) << 16)
             elif c[1] == 9:  # clock out enable
                 self.reply(1)
             elif c[1] == 19:  # reload from flash, only with the software's padding
                 if c[3] == 0 and c[4:8] == bytes([100, 100, 100, 100]):
                     self.reloaded = bool(c[2] & 1)
+                    if self.reloaded:
+                        self.reloads += 1
+                        marker = self.flash[board.MARKER_ADDR:board.MARKER_ADDR + 4] == board.MARKER
+                        if not self.two_images:  # (the update from firmware with one image: see after_one_image)
+                            if marker:
+                                self.two_images, self.version = True, 33
+                                if self.after_one_image == "watchdog":
+                                    self.application, self.watchdog_on = True, True
+                                else:
+                                    self.application, self.reason = False, 2
+                        else:  # the factory image starts the application image (also after a reload from it), with
+                            started = marker and not self.app_fails  # the watchdog off
+                            self.application, self.reason = started, 0 if started else 8 if marker else 4
+                            self.watchdog_on = False
                     self.reply(999)
                 else:
                     self.reply(998)
@@ -183,6 +204,9 @@ def test_update_works():
     fake = FakeBoard()
     ok, message = run_update(fake)
     assert ok and fake.reloaded and fake.erased, message
+    # (the new firmware came up with the watchdog on, as on a board: the software had the board restart)
+    assert fake.application and not fake.watchdog_on, message
+    assert fake.reloads == 2 and "But" not in message, (fake.reloads, message)
     assert fake.flash[:firmware_size()] == read(FIRMWARE)
     application = read(APPLICATION)
     assert fake.flash[board.APP_START:board.APP_START + len(application)] == application
@@ -191,10 +215,12 @@ def test_update_works():
 
 def test_update_of_older_firmware():
     """Firmware older than 33 isn't asked for its boot status (which it doesn't know)."""
-    fake = FakeBoard(version=32)
+    fake = FakeBoard(version=32, after_one_image="ran_out")
     ok, message = run_update(fake)
     assert ok and fake.reloaded and fake.erased, message
     assert marker(fake) == board.MARKER
+    # (the watchdog had restarted the new factory image, which stayed: the software had it start the main firmware)
+    assert fake.application and not fake.watchdog_on and fake.reloads == 2 and "But" not in message, message
 
 
 def test_files_fit():
@@ -218,6 +244,7 @@ def test_two_image_update_writes_only_the_application_image():
     fake = two_image_board()
     ok, message = run_update(fake)
     assert ok and fake.reloaded and not fake.erased, message
+    assert fake.application and fake.reloads == 1 and "But" not in message, (fake.reloads, message)
     assert fake.flash[:board.APP_START] == bytes([0x5A]) * board.APP_START, "the factory image was changed"
     application = read(APPLICATION)
     end = board.APP_START + len(application)
@@ -236,6 +263,33 @@ def test_two_image_update_from_the_backup_firmware():
     ok, message = run_update(fake)
     assert ok and fake.reloaded and not fake.erased, message
     assert marker(fake) == board.MARKER
+    assert fake.application and fake.reloads == 1, fake.reloads
+
+
+def test_connection_restarts_main_firmware_with_watchdog():
+    """A board found running its main firmware with the FPGA's watchdog on (after the update from firmware with one
+    image, by software that didn't restart it) is restarted when the software connects, before its setup."""
+    fake = two_image_board()
+    fake.watchdog_on = True
+    assert board.boot_status(fake).watchdog_on and "watchdog on" in board.boot_status(fake).describe()
+    controller = HardwareController.__new__(HardwareController)
+    real_sleep = board.time.sleep
+    board.time.sleep = fake.wait
+    try:
+        status, waited = HardwareController.read_boot_status(controller, 0, fake)
+    finally:
+        board.time.sleep = real_sleep
+    assert waited and fake.reloads == 1 and fake.application and not fake.watchdog_on
+    assert status.application and not status.watchdog_on and status.mode == 1
+
+
+def test_main_firmware_that_does_not_start_after_the_update():
+    """The flash is right, but the main firmware doesn't load after the reload: one more try, then the update says
+    so (the board runs its backup firmware)."""
+    fake = two_image_board(app_fails=True)
+    ok, message = run_update(fake)
+    assert ok and fake.reloads == 2 and not fake.application, (fake.reloads, message)
+    assert "But the board runs its backup firmware" in message and "CRC" in message, message
 
 
 def test_two_image_failures_leave_the_backup():
@@ -299,6 +353,12 @@ def test_boot_status_descriptions():
     assert not s.application_failed and "didn't take" in s.describe() and "0x0" in s.describe(), s.describe()
     s = board.BootStatus(0xE8000000 | 0x1300)  # (a factory image that read back the right settings)
     assert not s.refused and s.readback_address == board.APP_START and not s.readback_watchdog
+    # words a board answered: the main firmware as the factory image starts it, and with the watchdog on
+    s = board.BootStatus(0xF8400000)
+    assert s.application and s.mode == 1 and not s.watchdog_on and s.describe() == "runs its main firmware (and has a backup)"
+    s = board.BootStatus(0xF8C00000)
+    assert s.application and s.mode == 3 and s.watchdog_on and "watchdog on" in s.describe(), s.describe()
+    assert not s.application_failed
 
 
 def test_failed_write_is_retried():
