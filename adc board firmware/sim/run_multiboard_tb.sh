@@ -21,6 +21,6 @@ iverilog -g2012 -o phase_detector_tb.vvp phase_detector_tb.v ../phase_detector.v
 vvp -n phase_detector_tb.vvp | grep -v finish | tee multiboard_check.log
 grep -q "^PASS" multiboard_check.log || { echo "the phase detector test failed"; exit 1; }
 iverilog -g2012 -o multiboard_tb.vvp multiboard_tb.v rambuffer_model.v ../downsampler.v ../triggerer.v \
-  ../phase_detector.v command_processor_sim.v ../pwm_generator.v 2>&1 | grep -iv "timescale\|inherit"
+  ../phase_detector.v command_processor_sim.v ../bus_sync.v ../pwm_generator.v 2>&1 | grep -iv "timescale\|inherit"
 [ -f multiboard_tb.vvp ] || { echo "compile failed"; exit 1; }
 python multiboard_check.py run "$software" "$@" | tee -a multiboard_check.log

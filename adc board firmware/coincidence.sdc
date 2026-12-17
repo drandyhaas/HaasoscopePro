@@ -48,6 +48,15 @@ set_false_path -from [get_registers command_processor:inst1|highres*]
 set_false_path -from [get_registers command_processor:inst1|downsample*]
 set_false_path -from [get_registers command_processor:inst1|clkout_ena]
 
+## Registers crossing between pllmain's 50 MHz clock (c2) and its 80 MHz (c1) and 400 MHz (c3) ones. The LVDS calibration
+## steps c0, c1 and c3 but not c2, so their phase against c2 isn't the one their clock relationship gives: these crossings
+## are synchronized in the logic (see bus_sync.v), and get 5 ns here rather than the 1.25 to 2.5 ns that relationship
+## would give, which still keeps the bits of a bus within a few ns of each other.
+set_max_delay -from [get_registers triggerer:inst9|*] -to [get_registers command_processor:inst1|*_sync*] 5
+set_max_delay -from [get_registers triggerer:inst9|*] -to [get_registers command_processor:inst1|*acqstate_bus_sync|s1*] 5
+set_max_delay -from [get_registers phase_detector:*] -to [get_registers command_processor:inst1|phase_diff*sync1*] 5
+set_max_delay -from [get_registers command_processor:inst1|*] -to [get_registers triggerer:inst9|*_sync*] 5
+
 ## (The LVDS trigger outputs also start the phase detectors' measurements: that path, from c1 to c3 of the same PLL,
 ## is timed as it is, so that the phase detector always catches the start at the same edge of c3, in every build. The
 ## software steps c3 with c1, so the LVDS phase calibration doesn't change that. See phase_detector.v.)
@@ -92,7 +101,7 @@ set_min_delay -to [get_ports spimosi ] 0
 set_max_delay -to [get_ports spimosi ] 10
 
 set_input_delay -clock clk50 0 [get_ports boardin* ]
-set_input_delay -clock clk50 0 [get_ports overrange* ]
+set_false_path -from [get_ports overrange* ] ;# (from the ADC, on its own clock: synchronized in command_processor.v)
 set_output_delay -clock clk50 0 [get_ports boardout* ]
 set_output_delay -clock clk50 0 [get_ports debugout* ]
 
