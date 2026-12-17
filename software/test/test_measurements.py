@@ -9,6 +9,7 @@ import os
 import sys
 
 import numpy as np
+from scipy.special import ndtr
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from data_processor import DataProcessor, find_fundamental_frequency_scipy
@@ -72,6 +73,89 @@ def test_trigger_crossing_period_ignores_noise():
 def test_pulse_width_ignores_noise():
     for _ in range(10):
         assert abs(measure(sine(2e6, amp=2.0, noise=0.02))["Pulse width"] - 250.0) < 5.0
+
+
+def test_duty_cycle_over_whole_periods():
+    # 12.5 periods in the record: counting the samples over all of it read 48.8% for a 50% square wave seen on hardware,
+    # and up to 4% off here, depending on where the record ends
+    for duty in (0.5, 0.3, 0.8):
+        for _ in range(10):
+            m = measure(square(10e6, duty=duty, noise=0.02))
+            assert abs(m["Duty cycle"] - 100 * duty) < 0.3, (duty, m["Duty cycle"])
+    assert measure(np.full(N, 0.5))["Duty cycle"] == 0.0  # no edges: the fraction of the samples above the mid level
+
+
+def edges(width, period=100.0, noise=0.0, falling_first=False, smooth=False):
+    """A square wave of 1.0 and -1.0 with edges `width` samples from 20% to 80%, period 100 ns (several edges in the
+    rise time's fit window), at a random phase: straight edges, or with smooth, smooth ones (Gaussian, like a band
+    limited signal's: an edge of a sample or two can't be straight, it would have to be sharper than that between)."""
+    t = np.arange(N) / FS * 1e9 + rng.uniform(0, period)
+    d = t % period  # rising edge at 0 (and period), falling edge at period / 2
+    w = width / FS * 1e9
+    if smooth:
+        sigma = w / 1.6832  # (a Gaussian edge's 20%-80% time is 1.6832 sigma)
+        y = -1 + 2 * (ndtr(d / sigma) - ndtr((d - period / 2) / sigma) + ndtr((d - period) / sigma))
+    else:
+        ramp = w / 0.6  # 0% to 100%
+        y = np.clip(np.minimum(-1 + 2 * d / ramp, 1 - 2 * (d - period / 2) / ramp), -1.0, 1.0)
+        y = np.where(d >= period / 2 + ramp, np.clip(-1 + 2 * (d - period) / ramp, -1.0, 1.0), y)
+    if falling_first: y = -y
+    return y + noise * rng.standard_normal(N)
+
+
+def risetime(y, edge_fit=True, falling=False, edge_from_data=False):
+    s = ScopeState(1, 2)
+    s.fallingedge[0] = falling
+    x = np.arange(len(y)) / FS * 1e9
+    s.min_x, s.max_x = x[0], x[-1]
+    m, fit = DataProcessor(s).calculate_measurements(x, y, x[len(x) // 2], do_risetime_calc=True, use_edge_fit=edge_fit,
+                                                     channel_index=0, needs_freq=False, edge_from_data=edge_from_data)
+    name = "Falltime" if falling else "Risetime"
+    return m[name], m[name + " error"], fit
+
+
+def test_risetime_of_resolved_edges():
+    # With other edges in the fit window, the step fit (edge_fit False) used to fit one step to several edges: off by
+    # up to 10^11 times. (The edge fit's 0% and 100% are the lowest and highest samples, which noise widens a bit: it
+    # reads about 3% long here, as before.)
+    dt = 1e9 / FS
+    for edge_fit in (True, False):
+        for falling in (False, True):
+            for width in (5, 18):
+                for _ in range(5):
+                    rt, err, fit = risetime(edges(width, noise=0.01), edge_fit, falling)
+                    assert abs(rt - width * dt) < 0.08 * width * dt and err < 0.08 * width * dt, (edge_fit, falling, width, rt, err)
+                    assert fit is not None
+
+
+def test_risetime_of_fast_edges():
+    # Edges of 1-2 samples (as on hardware at full rate), with other edges in the fit window: the edge fit used to fit
+    # a line through points of two edges 100 ns apart (thousands of ns) or find none (NaN); the step fit gave about 0
+    # with an infinite error. Within its error (at least half a sample spacing when interpolated), or 20% when fitted
+    # (the step fit's straight ramp reads a smooth edge about 10% long).
+    dt = 1e9 / FS
+    for edge_fit in (True, False):
+        for falling in (False, True):
+            for width in (1.0, 1.5, 2.0):
+                for _ in range(10):
+                    rt, err, fit = risetime(edges(width, noise=0.005, smooth=True), edge_fit, falling)
+                    assert abs(rt - width * dt) <= max(err, 0.2 * width * dt), (edge_fit, falling, width, rt, err)
+                    assert np.isfinite(err) and err > 0 and fit is not None
+
+
+def test_risetime_of_a_math_channel_takes_its_own_edge():
+    # (a math channel may be inverted: it measures the edge nearest the trigger point whichever way it goes)
+    dt = 1e9 / FS
+    for edge_fit in (True, False):
+        for falling_first in (False, True):
+            s = ScopeState(1, 2)
+            x = np.arange(N) / FS * 1e9
+            s.min_x, s.max_x = x[0], x[-1]
+            m, _ = DataProcessor(s).calculate_measurements(x, 3.0 * edges(18, falling_first=falling_first), x[N // 2],
+                                                           do_risetime_calc=True, use_edge_fit=edge_fit, channel_index=0,
+                                                           needs_freq=False, edge_from_data=True)
+            rt = m.get("Risetime", m.get("Falltime"))
+            assert abs(rt - 18 * dt) < 0.05 * 18 * dt, (edge_fit, falling_first, m)
 
 
 if __name__ == "__main__":

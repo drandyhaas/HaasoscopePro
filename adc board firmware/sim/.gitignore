@@ -23,3 +23,5 @@ triggerer_delay_tb.vvp
 triggerer_delay_tb.log
 boot_tb.vvp
 boot_tb.log
+downsampler_ramp_tb.vvp
+downsampler_ramp_tb.log
