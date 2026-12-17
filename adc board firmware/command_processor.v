@@ -149,6 +149,7 @@ integer     flash_timer = 0;             // clocks the current flash command has
 reg [31:0]  idle_timer = 0;              // clocks since the last command
 reg [6:0]   flash_reset_hold = 0;        // >0: flash controller held in reset
 reg [7:0]   flash_timeout_count = 0, idle_reset_count = 0; // (read with command 2, 23)
+reg [7:0]   garbled_count = 0; // commands refused for their padding (read with command 2, 23)
 reg [ 3:0]  rx_counter = 0;
 reg [ 7:0]  rx_data[7:0];
 integer     length = 0;
@@ -206,6 +207,15 @@ endfunction
    length <= 4; \
    o_tvalid <= 1'b1; \
    state <= TX_DATA_CONST;
+
+// The commands that change something lasting (a readout, which marks the event read; SPI writes to the ADC, clock chip
+// and DACs; the SPI mode; PLL resets and phase steps; downsampling; relays and clock splitter; the clock output to the
+// next board; the fan; the board's place in the chain; the trigger delay and holdoff; the watchdog test) are carried
+// out only with the padding the software sends. Garbled data, such as a command stream that got out of step because
+// bytes were lost (a firmware upload, say), is refused and counted. A refused command still sends the reply it would
+// have sent (GARBLED_REPLY, or the unchanged value), except a readout, phase step or watchdog test, which send none.
+`define GARBLED_REPLY 32'hEE0000ED
+`define COUNT_GARBLED if (garbled_count != 8'hff) garbled_count <= garbled_count + 8'd1;
 
 integer i;
 always @ (posedge clk) begin
@@ -303,10 +313,18 @@ always @ (posedge clk) begin
 
    PROCESS : begin // do something, based on the command in the first byte
       case (rx_data[0])
-      0 : begin // send a length of bytes from the RAM buffer
-         length <= {rx_data[7],rx_data[6],rx_data[5],rx_data[4]};
-         ram_rd_address <= ram_address_triggered_sync - ram_preoffset; // set the address to read from at the triggered point - an offset, to see what happened before the trigger
-         state <= TX_DATA1;
+      0 : begin // send a length of bytes from the RAM buffer (padding 0,99,99,99,<length>)
+         if (rx_data[1]==99 && rx_data[2]==99 && rx_data[3]==99) begin
+            length <= {rx_data[7],rx_data[6],rx_data[5],rx_data[4]};
+            ram_rd_address <= ram_address_triggered_sync - ram_preoffset; // set the address to read from at the triggered point - an offset, to see what happened before the trigger
+            state <= TX_DATA1;
+         end
+         else begin // garbled: no reply, as for an unknown command
+            `COUNT_GARBLED
+            length <= 0;
+            o_tvalid <= 1'b0;
+            state <= INIT;
+         end
       end
 
       1 : begin // sets length of data to take, activates trigger for new event if we don't already have one
@@ -329,10 +347,16 @@ always @ (posedge clk) begin
             lvdsout_spare <= rx_data[2][0]; // used for telling order of devices
             o_tdata <= {8'd0, 7'd0,lvdsin_spare, 4'd0,lockinfo, 7'd0,~clkswitch};
          end
-         6: begin // old on/off fan control
-            if (rx_data[2][0]) fanpwm <= 8'hff;
-            else fanpwm <= 8'h00;
-            o_tdata <= fanon;
+         6: begin // old on/off fan control (padding 2,6,<on>,100,100,100,100,100)
+            if (rx_data[3]==100 && rx_data[4]==100 && rx_data[5]==100 && rx_data[6]==100 && rx_data[7]==100) begin
+               if (rx_data[2][0]) fanpwm <= 8'hff;
+               else fanpwm <= 8'h00;
+               o_tdata <= fanon;
+            end
+            else begin
+               `COUNT_GARBLED
+               o_tdata <= `GARBLED_REPLY;
+            end
          end
          7: begin
             prelengthtotake <= {rx_data[3],rx_data[2]};
@@ -342,9 +366,15 @@ always @ (posedge clk) begin
             dorolling <= rx_data[2][0];
             o_tdata <= dorolling;
          end
-         9: begin
-            clkout_ena <= rx_data[2][0];
-            o_tdata <= {31'd0,clkout_ena};
+         9: begin // the clock output to the next board (padding 2,9,<on>,0,99,99,99,99)
+            if (rx_data[3]==0 && rx_data[4]==99 && rx_data[5]==99 && rx_data[6]==99 && rx_data[7]==99) begin
+               clkout_ena <= rx_data[2][0];
+               o_tdata <= {31'd0,clkout_ena};
+            end
+            else begin
+               `COUNT_GARBLED
+               o_tdata <= `GARBLED_REPLY;
+            end
          end
          10: begin
             auxoutselector <= rx_data[2][3:0];
@@ -353,9 +383,15 @@ always @ (posedge clk) begin
          11: o_tdata <= eventtime_sync;
          12: o_tdata <= {16'd0,phase_diff_sync};
          13: o_tdata <= {16'd0,phase_diff_b_sync};
-         14: begin
-            firstlast <= rx_data[2][1:0];
-            o_tdata <= {30'd0,firstlast};
+         14: begin // the board's place in the chain (padding 2,14,<firstlast>,0,99,99,99,99)
+            if (rx_data[3]==0 && rx_data[4]==99 && rx_data[5]==99 && rx_data[6]==99 && rx_data[7]==99) begin
+               firstlast <= rx_data[2][1:0];
+               o_tdata <= {30'd0,firstlast};
+            end
+            else begin
+               `COUNT_GARBLED
+               o_tdata <= `GARBLED_REPLY;
+            end
          end
          15: o_tdata <= {12'd0, sample1_triggered_sync};
          16: o_tdata <= {12'd0, sample2_triggered_sync};
@@ -369,33 +405,52 @@ always @ (posedge clk) begin
             end
             else o_tdata <= 998;
          end
-         20: begin
-            trigger_options[0] <= rx_data[2];
-            trigger_options[1] <= rx_data[3];
-            o_tdata <= 120;
+         20: begin // trigger delay and holdoff (padding 2,20,<delay>,<holdoff>,0,0,0,0)
+            if (rx_data[4]==0 && rx_data[5]==0 && rx_data[6]==0 && rx_data[7]==0) begin
+               trigger_options[0] <= rx_data[2];
+               trigger_options[1] <= rx_data[3];
+               o_tdata <= 120;
+            end
+            else begin
+               `COUNT_GARBLED
+               o_tdata <= `GARBLED_REPLY;
+            end
          end
-         21: begin // new pwm fan control
-            fanpwm <= rx_data[2];
-            o_tdata <= {24'd0,fanpwm};
+         21: begin // new pwm fan control (padding 2,21,<pwm>,100,100,100,100,100)
+            if (rx_data[3]==100 && rx_data[4]==100 && rx_data[5]==100 && rx_data[6]==100 && rx_data[7]==100) begin
+               fanpwm <= rx_data[2];
+               o_tdata <= {24'd0,fanpwm};
+            end
+            else begin
+               `COUNT_GARBLED
+               o_tdata <= `GARBLED_REPLY;
+            end
          end
          22: o_tdata <= watchdog_counter;
-         23: o_tdata <= {16'd0, flash_timeout_count, idle_reset_count}; // safeguard counters
+         23: o_tdata <= {8'd0, garbled_count, flash_timeout_count, idle_reset_count}; // safeguard counters
          default: o_tdata <= 0;
          endcase
          `SEND_STD_USB_RESPONSE
       end
 
-      3 : begin // SPI command
+      3 : begin // SPI command (padding 3,<cs>,<bytes 1-4>,100,<number of bytes: 2, 3 or 4>)
          case (spistate)
          0 : begin
-            spimisossel <= rx_data[1][2:0]; // select requested data from chip
-            spics[rx_data[1][2:0]] <= 1'b0; //select requested chip
-            spitx <= rx_data[2]; //first byte to send
-            if (spicscounter==6'd10) begin // wait a bit for cs to go low
-               spicscounter <= 6'd0;
-               spistate <= 4'd1;
+            if (rx_data[6]!=100 || (rx_data[7]!=2 && rx_data[7]!=3 && rx_data[7]!=4)) begin // garbled
+               `COUNT_GARBLED
+               o_tdata <= `GARBLED_REPLY;
+               `SEND_STD_USB_RESPONSE
             end
-            else spicscounter <= spicscounter + 6'd1;
+            else begin
+               spimisossel <= rx_data[1][2:0]; // select requested data from chip
+               spics[rx_data[1][2:0]] <= 1'b0; //select requested chip
+               spitx <= rx_data[2]; //first byte to send
+               if (spicscounter==6'd10) begin // wait a bit for cs to go low
+                  spicscounter <= 6'd0;
+                  spistate <= 4'd1;
+               end
+               else spicscounter <= spicscounter + 6'd1;
+            end
          end
          1 : begin
             if (spitxready) begin
@@ -460,27 +515,47 @@ always @ (posedge clk) begin
          endcase
       end
 
-      4 : begin // set SPI_MODE (see SPI_Master.v)
-         spireset_L <= 1'b0;
-         spi_mode <= rx_data[1][1:0];
-         o_tdata <= rx_data[1];
+      4 : begin // set SPI_MODE (see SPI_Master.v) (padding 4,<mode>,0,0,0,0,0,0)
+         if (rx_data[2]==0 && rx_data[3]==0 && rx_data[4]==0 && rx_data[5]==0 && rx_data[6]==0 && rx_data[7]==0) begin
+            spireset_L <= 1'b0;
+            spi_mode <= rx_data[1][1:0];
+            o_tdata <= rx_data[1];
+         end
+         else begin
+            `COUNT_GARBLED
+            o_tdata <= `GARBLED_REPLY;
+         end
          `SEND_STD_USB_RESPONSE
       end
 
-      5 : begin // reset plls
-         pllreset2 <= 1'b1;
-         o_tdata <= 5;
+      5 : begin // reset plls (padding 5,99,99,99,100,100,100,100)
+         if (rx_data[1]==99 && rx_data[2]==99 && rx_data[3]==99 &&
+             rx_data[4]==100 && rx_data[5]==100 && rx_data[6]==100 && rx_data[7]==100) begin
+            pllreset2 <= 1'b1;
+            o_tdata <= 5;
+         end
+         else begin
+            `COUNT_GARBLED
+            o_tdata <= `GARBLED_REPLY;
+         end
          `SEND_STD_USB_RESPONSE
       end
 
-      6 : begin // for clock phase adjustment
-         phasecounterselect <= rx_data[2][2:0];// 000:all 001:M 010:C0 011:C1 100:C2 101:C3 110:C4.
-         phaseupdown <= rx_data[3][0]; // up or down
-         scanclk <= 1'b0; // start low
-         phasestep[rx_data[1]] <= 1'b1; // assert - the index here selects which pll to adjust
-         pllclock_counter <= 0;
-         scanclk_cycles <= 0;
-         state <= PLLCLOCK;
+      6 : begin // for clock phase adjustment (padding 6,<pll 0-3>,<counter 0-6>,<up 0-1>,100,100,100,100), no reply
+         if (rx_data[1]<=3 && rx_data[2]<=6 && rx_data[3]<=1 &&
+             rx_data[4]==100 && rx_data[5]==100 && rx_data[6]==100 && rx_data[7]==100) begin
+            phasecounterselect <= rx_data[2][2:0];// 000:all 001:M 010:C0 011:C1 100:C2 101:C3 110:C4.
+            phaseupdown <= rx_data[3][0]; // up or down
+            scanclk <= 1'b0; // start low
+            phasestep[rx_data[1]] <= 1'b1; // assert - the index here selects which pll to adjust
+            pllclock_counter <= 0;
+            scanclk_cycles <= 0;
+            state <= PLLCLOCK;
+         end
+         else begin // garbled: no reply, as for a phase step
+            `COUNT_GARBLED
+            state <= INIT;
+         end
       end
 
       7 : begin // try to switch clocks: only with the padding the software sends (7,0,0,0,99,99,99,99), so that garbled
@@ -523,17 +598,29 @@ always @ (posedge clk) begin
          `SEND_STD_USB_RESPONSE
       end
 
-      9 : begin // downsample and highres settings
-         downsample <= rx_data[1][4:0];
-         highres <= rx_data[2][0];
-         downsamplemerging <= rx_data[3];
-         o_tdata <= 9;
+      9 : begin // downsample and highres settings (padding 9,<downsample>,<highres>,<merging>,100,100,100,100)
+         if (rx_data[4]==100 && rx_data[5]==100 && rx_data[6]==100 && rx_data[7]==100) begin
+            downsample <= rx_data[1][4:0];
+            highres <= rx_data[2][0];
+            downsamplemerging <= rx_data[3];
+            o_tdata <= 9;
+         end
+         else begin
+            `COUNT_GARBLED
+            o_tdata <= `GARBLED_REPLY;
+         end
          `SEND_STD_USB_RESPONSE
       end
 
-      10 : begin // boardout controls
-         boardout[rx_data[1][2:0]] <= rx_data[2][0]; // set bit given by rx_data1 to value in rx_data2
-         o_tdata <= boardout;
+      10 : begin // boardout controls: relays and clock splitter (padding 10,<bit>,<0 or 1>,0,0,0,0,0)
+         if (rx_data[2]<=1 && rx_data[3]==0 && rx_data[4]==0 && rx_data[5]==0 && rx_data[6]==0 && rx_data[7]==0) begin
+            boardout[rx_data[1][2:0]] <= rx_data[2][0]; // set bit given by rx_data1 to value in rx_data2
+            o_tdata <= boardout;
+         end
+         else begin
+            `COUNT_GARBLED
+            o_tdata <= `GARBLED_REPLY;
+         end
          `SEND_STD_USB_RESPONSE
       end
 
@@ -550,8 +637,12 @@ always @ (posedge clk) begin
          `SEND_STD_USB_RESPONSE
       end
 
-      13 : begin // test watchdog timer - doesn't return!
-         //
+      13 : begin // test watchdog timer - doesn't return! (padding 13,0,0,0,0,0,0,0)
+         if (rx_data[1]!=0 || rx_data[2]!=0 || rx_data[3]!=0 || rx_data[4]!=0 || rx_data[5]!=0 || rx_data[6]!=0 ||
+             rx_data[7]!=0) begin // garbled: don't hang
+            `COUNT_GARBLED
+            state <= INIT;
+         end
       end
 
       14 : begin // read-register function
@@ -844,6 +935,8 @@ always @ (posedge clk) begin
       rx_data[2] <= 8'h00; // ADC address 1
       rx_data[3] <= 8'h02; // ADC address 2
       rx_data[4] <= 8'h03; // power down ADC
+      rx_data[6] <= 8'd100; // (the padding of an SPI command, see command 3)
+      rx_data[7] <= 8'd3; // 3 bytes
       state <= PROCESS;
    end
 

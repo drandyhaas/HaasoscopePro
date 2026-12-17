@@ -173,7 +173,7 @@ module acquisition_tb;
     $fwrite(fdump, "VERSION %0d\n", r);
     $fwrite(fdump, "SETTINGS %0d %0d %0d %0d %0d\n", EXPECT_SAMPLES, EXTRA, TRIGGERPOS, TRIGGERLEVEL, TRIGGERDELTA);
     send8(2, 8, 0, 0, 100, 100, 100, 100); reply(2000);  // not rolling
-    send8(2, 14, 0, 0, 100, 100, 100, 100); reply(2000); // neither first nor last board
+    send8(2, 14, 0, 0, 99, 99, 99, 99); reply(2000);     // neither first nor last board
     send8(2, 10, 0, 0, 100, 100, 100, 100); reply(2000); // auxout off
 
     while (!$feof(fplan)) begin

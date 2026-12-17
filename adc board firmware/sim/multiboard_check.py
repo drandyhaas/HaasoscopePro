@@ -145,7 +145,7 @@ def settings(sc, board, coarse=0):
     """The commands that set a board up (as the software sends them)."""
     tp = sc["triggerpos"] + TRIGGERSHIFT + coarse
     tot = sc["tot"]  # (the trigger board's, on every board: what the software sends now)
-    return [[2, 8, 0, 0, 100, 100, 100, 100], [2, 14, firstlast(board, sc["nboards"]), 0, 100, 100, 100, 100],
+    return [[2, 8, 0, 0, 100, 100, 100, 100], [2, 14, firstlast(board, sc["nboards"]), 0, 99, 99, 99, 99],
             [2, 10, 0, 0, 100, 100, 100, 100], [9, 0, 1, sc["merging"], 100, 100, 100, 100],
             [8, TRIGGERLEVEL + 1, TRIGGERDELTA, tp >> 8, tp & 255, tot, 0, 128],
             [2, 7, sc["triggerpos"] + 5, 0, 0, 0, 0, 0], [2, 20, sc["delay"] if board == sc["B"] else 0, 0, 0, 0, 0, 0]]
