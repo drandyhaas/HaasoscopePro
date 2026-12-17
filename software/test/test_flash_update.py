@@ -293,6 +293,12 @@ def test_boot_status_descriptions():
     fake.flash[board.MARKER_ADDR] = 0xFF
     s = board.boot_status(fake)
     assert s.application_failed and "no main firmware" in s.describe(), s.describe()
+    # the FPGA didn't take the start settings (as the remote update block reads them back): not a missing image
+    s = board.BootStatus(0xE8000000 | 1 << 21 | 1 << 15 | 0x0000)
+    assert s.refused and s.readback_watchdog and s.readback_address == 0, vars(s)
+    assert not s.application_failed and "didn't take" in s.describe() and "0x0" in s.describe(), s.describe()
+    s = board.BootStatus(0xE8000000 | 0x1300)  # (a factory image that read back the right settings)
+    assert not s.refused and s.readback_address == board.APP_START and not s.readback_watchdog
 
 
 def test_failed_write_is_retried():

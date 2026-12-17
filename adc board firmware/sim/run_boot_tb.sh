@@ -1,9 +1,10 @@
 #!/bin/sh
 # Simulates the two-image boot of command_processor.v (see "Two firmware images" there) with Icarus Verilog, one run per
 # scenario (see boot_tb.v): whether the factory image starts the application image, for each way it was started, with
-# and without the application image's marker, with a remote update block or flash that doesn't answer; command 2,19 in
-# both images, command 2,24, and the protection of the factory image (writes, sector erases). Needs Icarus Verilog 12
-# (iverilog, vvp) on the PATH, and python.  Usage, e.g. in Git Bash:  sh "adc board firmware/sim/run_boot_tb.sh"
+# and without the application image's marker, with a remote update block or flash that doesn't answer, or a block that
+# takes no write; command 2,19 in both images, command 2,24, and the protection of the factory image (writes, sector
+# erases). Needs Icarus Verilog 12 (iverilog, vvp) on the PATH, and python.
+# Usage, e.g. in Git Bash:  sh "adc board firmware/sim/run_boot_tb.sh"
 cd "$(dirname "$0")" || exit 1
 python make_sim_copy.py ../command_processor.v command_processor_sim.v || exit 1
 rm -f boot_tb.vvp
@@ -28,6 +29,8 @@ for scenario in \
   "+mode=0 +reason=0 +marker +rudead +reload" \
   "+mode=0 +reason=0 +marker +rustuck" \
   "+mode=0 +reason=0 +marker +flashdead" \
+  "+mode=0 +reason=0 +marker +ruignore +reload" \
+  "+mode=0 +reason=0 +ruignore +reload" \
   "+mode=0 +reason=16 +cmds"
 do
   # shellcheck disable=SC2086

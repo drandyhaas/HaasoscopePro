@@ -4,6 +4,7 @@
 // Scenario options:
 //   +mode=<0 factory, 1 application>  +reason=<the factory image's start reason, 0-31>  +marker (the application
 //   image's marker is in the flash)  +rudead / +rustuck (the remote update block never answers / stays busy)
+//   +ruignore (the remote update block takes no write: the application image mustn't be started)
 //   +flashdead (the flash controller never returns data)  +stay (send 2,24,1 while a reload waits)
 //   +reload (send 2,19 after startup)  +cmds (the flash commands: protection of the factory image, sector erase)
 // Prints PASS/FAIL lines and a SUMMARY. Run with run_boot_tb.sh.
@@ -99,18 +100,21 @@ module tb;
   reg reconf_seen = 0, bootup_at_reconf = 0; integer reconf_time = 0;
   always @(posedge clk) if (reloadflash && !reconf_seen) begin reconf_seen = 1; bootup_at_reconf = dut.didbootup; reconf_time = $time; end
 
-  integer mode, reason, t0; reg marker, jump, window_jump;
+  integer mode, reason, t0; reg marker, jump, window_jump, ignore, tried;
   initial begin
     if (!$value$plusargs("mode=%d", mode)) mode = 0;
     if (!$value$plusargs("reason=%d", reason)) reason = 0;
     marker = $test$plusargs("marker");
     ru.mode = mode; ru.reason = reason; ru.dead = $test$plusargs("rudead"); ru.stuck = $test$plusargs("rustuck");
+    ignore = $test$plusargs("ruignore"); ru.ignore_writes = ignore;
     flashdead = $test$plusargs("flashdead");
     if (marker) begin mem[24'h1F0000] = 8'hA5; mem[24'h1F0001] = 8'h5A; mem[24'h1F0002] = 8'hC3; mem[24'h1F0003] = 8'h3C; end
-    jump = mode == 0 && marker && reason == 0 && !ru.dead && !ru.stuck && !flashdead;
-    window_jump = mode == 0 && marker && reason == 1 && !ru.dead && !ru.stuck && !flashdead;
-    $display("scenario: mode %0d, reason %0d, marker %0d%0s%0s%0s%0s%0s", mode, reason, marker,
+    tried = mode == 0 && marker && reason == 0 && !ru.dead && !ru.stuck && !flashdead; // (starts it at power-up)
+    jump = tried && !ignore;
+    window_jump = mode == 0 && marker && reason == 1 && !ru.dead && !ru.stuck && !flashdead && !ignore;
+    $display("scenario: mode %0d, reason %0d, marker %0d%0s%0s%0s%0s%0s%0s", mode, reason, marker,
              ru.dead ? ", remote update block dead" : "", ru.stuck ? ", remote update block stuck busy" : "",
+             ignore ? ", remote update block takes no write" : "",
              flashdead ? ", flash returns nothing" : "", $test$plusargs("stay") ? ", stay" : "",
              $test$plusargs("reload") ? ", reload" : "");
 
@@ -122,6 +126,7 @@ module tb;
       check(!bootup_at_reconf, "  before the startup runs (no SPI to the ADC, no USB)");
       check(ru.reconfig_address_written && ru.reconfig_address == 24'h130000, "  from 0x130000");
       check(ru.wd_written && ru.reconfig_wd == 0, "  with its watchdog off");
+      check(ru.ignored_writes == 0, "  every write taken (read_source 00)");
       check(ru.bad_reads == 0, "  no reads of meaningless parameters");
       $display("  (after %0d us)", reconf_time / 1000);
     end
@@ -137,6 +142,12 @@ module tb;
         check(r[28] == (mode != 0), "  boot status: which image runs");
         check(r[27] == (marker && !flashdead), "  boot status: the marker");
         check(mode != 0 || r[20:16] == reason, "  boot status: the start reason");
+        if (tried) begin
+          check(r[21] && !reconf_seen, "  boot status: starting the application image was refused (settings not taken)");
+          check(r[15] && r[14:0] == 0, "  boot status: what was read back (watchdog on, address 0)");
+          check(ru.ignored_writes == 2, "  (both writes were ignored)");
+        end
+        else check(!r[21], "  boot status: nothing refused");
       end
       else if (ru.dead) check(r[30] && !r[29], "  boot status: the remote update block didn't answer");
       else check(!r[30], "  boot status: the remote update block is still busy");
@@ -163,9 +174,14 @@ module tb;
         send8(2,19,1,0,100,100,100,100); reply(2000); check(got && r == 999, "2,19 (reload): 999");
         t0 = 0; while (!reconf_seen && t0 < 20000) begin cycles(1); t0 = t0 + 1; end
         cycles(100);
-        if (mode == 0 && !ru.dead && !ru.stuck)
-          check(reconf_seen && ru.reconfig_address_written && ru.reconfig_address == 24'h130000 && ru.reconfig_wd == 0,
-                "  the factory image starts the application image (0x130000, watchdog off)");
+        if (mode == 0 && !ru.dead && !ru.stuck && ignore) begin
+          check(!reconf_seen, "  the block takes no write: the application image isn't started");
+          status; check(got && r[21], "  boot status: refused");
+          send8(2,0,0,0,0,0,0,0); reply(2000); check(got && r > 0 && r < 1000, "  still answers (firmware version)");
+        end
+        else if (mode == 0 && !ru.dead && !ru.stuck)
+          check(reconf_seen && ru.reconfig_address_written && ru.reconfig_address == 24'h130000 && ru.reconfig_wd == 0
+                && ru.ignored_writes == 0, "  the factory image starts the application image (0x130000, watchdog off)");
         else if (mode != 0)
           check(reconf_seen && ru.writes == 0, "  the application image reloads (the factory image starts), nothing written");
         else if (ru.dead) check(reconf_seen, "  reconfig anyway");

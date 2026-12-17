@@ -1,7 +1,7 @@
 BLOCK		START ADDRESS		END ADDRESS
 
 dualboot_marker.hex		0x001F0000		0x001F0003
-Page_1		0x00130000		0x001A6E9E
+Page_1		0x00130000		0x001A6E7B
 Page_0		0x00000000		0x00122F6B
 
 
@@ -12,6 +12,6 @@ Quad-Serial configuration device dummy clock cycle: 8
 
 Notes:
 
-- Data checksum for this conversion is 0x0881A5E7
+- Data checksum for this conversion is 0x08833CE9
 
 - All the addresses in this file are byte addresses

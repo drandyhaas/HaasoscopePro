@@ -73,14 +73,19 @@ class BootStatus:
         self.stay = bool(word >> 26 & 1)         # asked to stay in the factory image (2,24,1)
         self.pending = bool(word >> 25 & 1)      # the factory image starts the application image in a moment
         self.factory_writable = bool(word >> 24 & 1)  # (after a bulk erase)
+        self.refused = bool(word >> 21 & 1)      # the FPGA didn't take the application image's start settings, so
+        # the factory image didn't start it (and won't until the next power-up); what it read back:
+        self.readback_watchdog = bool(word >> 15 & 1)  # (must be off)
+        self.readback_address = (word & 0x7FFF) << 8   # (must be APP_START)
         self.reason = word >> 16 & 0x1F          # why the factory image was started: bit 0 reloaded (2,19), 1
         # watchdog, 2 nSTATUS (no or bad application image), 3 CRC error, 4 the nCONFIG button or JTAG; 0 power-up
 
     @property
     def application_failed(self) -> bool:
-        """The factory image runs because the application image is missing or didn't start."""
+        """The factory image runs because the application image is missing or didn't start (installing the firmware
+        again may help; not if the FPGA refused the start settings)."""
         return (self.two_images and self.known and self.ok and not self.application and not self.pending
-                and not self.stay and (not self.marker or bool(self.reason & 0x0E)))
+                and not self.stay and not self.refused and (not self.marker or bool(self.reason & 0x0E)))
 
     def describe(self) -> str:
         if not self.two_images:
@@ -89,6 +94,10 @@ class BootStatus:
             return "runs firmware with a backup, but which of its images runs is unknown (no answer from the FPGA)"
         if self.application:
             return "runs its main firmware (and has a backup)"
+        if self.refused:
+            return (f"runs its backup firmware: its FPGA didn't take the main firmware's start settings (read back: "
+                    f"address {self.readback_address:#x}, watchdog {'on' if self.readback_watchdog else 'off'}), so "
+                    f"the main firmware wasn't started")
         if self.pending:
             return "runs its backup firmware, and starts its main firmware in a moment"
         if self.stay:

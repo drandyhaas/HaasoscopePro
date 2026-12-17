@@ -172,7 +172,9 @@ reg [7:0]   garbled_count = 0; // commands refused for their padding (read with 
 // or the application image asked to be reloaded (command 2,19; status 1): then after a second, in which command 2,24,1
 // keeps the factory image running. It stays after any other start: the application image failed to load (no image:
 // nSTATUS, a damaged one: CRC error) or its watchdog ran out, the nCONFIG button (SW3) was pressed, or it was loaded over
-// JTAG. So a failed or interrupted update leaves the factory image running, and the board answers over USB.
+// JTAG. So a failed or interrupted update leaves the factory image running, and the board answers over USB. To start
+// the application image, the factory image writes its boot address and "watchdog off" into the remote update block,
+// reads both back, and reconfigures only if they read back right; if not, it stays (and command 2,24 says so).
 localparam [23:0] APP_START = 24'h130000;
 localparam [7:0]  APP_FIRST_SECTOR = 8'h13, MARKER_SECTOR = 8'h1F;
 localparam [23:0] MARKER_ADDR = 24'h1F0000;
@@ -196,9 +198,12 @@ reg [4:0]   ru_reason = 0;        // why the factory image was started (bit 0: r
                                   // watchdog, 2: nSTATUS (no image), 3: CRC error, 4: the nCONFIG pin or JTAG)
 reg [28:0]  ru_value = 0;
 reg         jump_pending = 0, boot_reconfig = 0;
+reg         jump_refused = 0;     // the block didn't take the application image's settings: the factory image stays
+reg         check_wd = 0;         // the settings read back before a jump: the watchdog enable (must be 0),
+reg [23:0]  check_addr = 0;       // and the boot address (must be APP_START)
 assign      reloadflash = boot_reconfig;
 wire [31:0] boot_status = {1'b1, ru_ready, ru_ok, ru_mode != 2'd0, markerdone & marker_ok, boot_stay, jump_pending,
-                           factory_unlocked, ru_mode, 1'b0, ru_reason, 16'd0}; // (command 2,24)
+                           factory_unlocked, ru_mode, jump_refused, ru_reason, check_wd, check_addr[22:8]}; // (2,24)
 wire [7:0]  marker_byte = markerbyte == 2'd0 ? 8'hA5 : markerbyte == 2'd1 ? 8'h5A : markerbyte == 2'd2 ? 8'hC3 : 8'h3C;
 reg [ 3:0]  rx_counter = 0;
 reg [ 7:0]  rx_data[7:0];
@@ -1079,7 +1084,7 @@ always @ (posedge clk) begin
          default : flashstate <= 4'd0;
          endcase
       end
-      else if (ru_ready && !(ru_ok && ru_mode == 2'd0 && marker_ok && ru_reason == 5'd0)) begin
+      else if (ru_ready && (!(ru_ok && ru_mode == 2'd0 && marker_ok && ru_reason == 5'd0) || jump_refused)) begin
          bootseldone <= 1'b1; // not starting the application image now
          state <= INIT;
       end
@@ -1155,9 +1160,11 @@ end
 // Remote update control (see "Two firmware images"): reads which image runs and why at startup, starts the application
 // image when the factory image should, and carries out command 2,19 (the factory image then starts the application
 // image, the application image reloads, so the factory image starts again). Its reads and writes take 47-62 cycles of
-// its clock (clk_over_4); data_out is valid once busy falls.
+// its clock (clk_over_4); data_out is valid once busy falls. The block takes a write only with read_source 00 (any
+// other is ignored), and reads back what was written with read_source 11: the jump checks that before reconfiguring.
 localparam [3:0] RU_START=4'd0, RU_GOTMODE=4'd1, RU_GOTREASON=4'd2, RU_READY=4'd3, RU_WDOFF=4'd4, RU_BOOTADDR=4'd5,
-                 RU_RECONFIG=4'd6, RU_WAITBUSY=4'd7, RU_WAITIDLE=4'd8;
+                 RU_RECONFIG=4'd6, RU_WAITBUSY=4'd7, RU_WAITIDLE=4'd8, RU_CHECKWD=4'd9, RU_CHECKADDR=4'd10,
+                 RU_CHECKED=4'd11, RU_REFUSED=4'd12;
 always @ (posedge clk) begin
    case (rustate)
    RU_START : begin // once the block is out of its power-up state: read which image runs
@@ -1256,6 +1263,7 @@ always @ (posedge clk) begin
    end
    RU_WDOFF : begin // the application image's watchdog off: it's on by default, and the application doesn't reset it
       ru_param <= 3'b011;
+      ru_read_source <= 2'b00; // (the block ignores a write with any other)
       ru_data_in <= 24'd0;
       ru_write_param <= 1'b1;
       ru_fail <= 1'b0;
@@ -1264,14 +1272,40 @@ always @ (posedge clk) begin
    end
    RU_BOOTADDR : begin // where the application image starts (its byte address, the low two bits 0)
       ru_param <= 3'b100;
+      ru_read_source <= 2'b00;
       ru_data_in <= APP_START;
       ru_write_param <= 1'b1;
-      rureturn <= RU_RECONFIG;
+      rureturn <= RU_CHECKWD;
       rustate <= RU_WAITBUSY;
    end
-   RU_RECONFIG : begin // (also if a write failed: then the factory image comes back, with the reason)
+   RU_CHECKWD : begin // read both settings back
+      ru_param <= 3'b011;
+      ru_read_source <= 2'b11; // (what the next reconfiguration uses)
+      ru_read_param <= 1'b1;
+      rureturn <= RU_CHECKADDR;
+      rustate <= RU_WAITBUSY;
+   end
+   RU_CHECKADDR : begin
+      check_wd <= ru_value[0];
+      ru_param <= 3'b100;
+      ru_read_source <= 2'b11;
+      ru_read_param <= 1'b1;
+      rureturn <= RU_CHECKED;
+      rustate <= RU_WAITBUSY;
+   end
+   RU_CHECKED : begin
+      check_addr <= ru_value[23:0];
+      if (!ru_fail && !check_wd && ru_value[23:0] == APP_START) rustate <= RU_RECONFIG;
+      else begin // a write or read failed, or didn't take: starting now could start the wrong image, or one with its
+         jump_refused <= 1'b1; // watchdog on, so the factory image stays (until the next power-up)
+         jump_pending <= 1'b0;
+         rustate <= RU_REFUSED;
+      end
+   end
+   RU_RECONFIG : begin // the application image starts (or a reload, in the application image)
       boot_reconfig <= 1'b1; // held: the block starts the reconfiguration once it's idle
    end
+   RU_REFUSED : ; // stays (command 2,19 does nothing more)
    default : rustate <= RU_START;
    endcase
 end
