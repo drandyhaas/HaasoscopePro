@@ -115,27 +115,31 @@ def risetime(y, edge_fit=True, falling=False, edge_from_data=False):
 
 
 def test_risetime_of_resolved_edges():
+    # With other edges in the fit window, the step fit (edge_fit False) used to fit one step to several edges: off by
+    # up to 10^11 times. (The edge fit's 0% and 100% are the lowest and highest samples, which noise widens a bit: it
+    # reads about 3% long here, as before.)
     dt = 1e9 / FS
     for edge_fit in (True, False):
         for falling in (False, True):
             for width in (5, 18):
                 for _ in range(5):
                     rt, err, fit = risetime(edges(width, noise=0.01), edge_fit, falling)
-                    assert abs(rt - width * dt) < max(0.05 * width * dt, 3 * err), (edge_fit, falling, width, rt, err)
+                    assert abs(rt - width * dt) < 0.08 * width * dt and err < 0.08 * width * dt, (edge_fit, falling, width, rt, err)
                     assert fit is not None
 
 
 def test_risetime_of_fast_edges():
     # Edges of 1-2 samples (as on hardware at full rate), with other edges in the fit window: the edge fit used to fit
     # a line through points of two edges 100 ns apart (thousands of ns) or find none (NaN); the step fit gave about 0
-    # with an infinite error. Within its error (at least half a sample spacing when interpolated), or 10% when fitted.
+    # with an infinite error. Within its error (at least half a sample spacing when interpolated), or 20% when fitted
+    # (the step fit's straight ramp reads a smooth edge about 10% long).
     dt = 1e9 / FS
     for edge_fit in (True, False):
         for falling in (False, True):
             for width in (1.0, 1.5, 2.0):
                 for _ in range(10):
                     rt, err, fit = risetime(edges(width, noise=0.005, smooth=True), edge_fit, falling)
-                    assert abs(rt - width * dt) <= max(err, 0.1 * width * dt), (edge_fit, falling, width, rt, err)
+                    assert abs(rt - width * dt) <= max(err, 0.2 * width * dt), (edge_fit, falling, width, rt, err)
                     assert np.isfinite(err) and err > 0 and fit is not None
 
 
