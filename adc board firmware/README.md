@@ -117,6 +117,7 @@ FT232H USB 2.0 Chip → PC Software
 | 15 | Read flash | Reads byte from on-board flash memory |
 | 16 | Write flash | Writes byte to flash (requires auth) |
 | 17 | Erase flash | Bulk erases flash (requires auth) |
+| 18 | Erase flash sector | Erases a 64 kB sector of the application image or its marker (see Two firmware images) |
 
 ### 6. FTDI 245-FIFO Controller (ftdi245fifo/)
 - **Purpose:** Interfaces with FT232H USB chip using 245-FIFO mode
@@ -254,6 +255,17 @@ A 32-bit counter increments at the LVDS clock rate and captures the timestamp wh
 ### Flash Firmware Updates
 The firmware supports reading/writing the on-board flash memory, allowing firmware updates without a JTAG programmer (requires authentication to prevent accidental corruption).
 
+### Two firmware images
+The flash (an EPCS16, 2 MB) holds two copies of the firmware, so that a firmware update that fails partway can't leave a board that doesn't start:
+
+| Flash address | Contents | File |
+|---|---|---|
+| 0x000000 | factory image (the backup firmware) | `output_files/coincidence_auto.rpd` |
+| 0x130000 | application image (the main firmware), compressed | `output_files/coincidence_compressed_auto.rpd` |
+| 0x1F0000 | marker A5 5A C3 3C: the application image is complete | |
+
+The FPGA starts the factory image at power-up. That reads the marker and the remote update block's status, and starts the application image right away if the marker is there (see "Two firmware images" in `command_processor.v`). It stays in the factory image if the marker is missing, if the application image didn't start (the FPGA then goes back to the factory image by itself), or if it was started with the configuration button (SW3) or over JTAG. A firmware update from the software erases the marker, rewrites and checks the application image, and writes the marker last; the factory image is written only when updating a board whose firmware doesn't have two images yet (or after a bulk erase). Command 2,24 tells which image runs and why.
+
 ### Fan Control & LED Indicators
 - PWM-controlled cooling fan with software-adjustable duty cycle
 - 2 RGB neo-pixel LEDs for status indication
@@ -300,8 +312,8 @@ If you've made changes to the code, recompile
  - Attach USB Blaster to board via JTAG (to set up the usb blaster see tips below)
  - Tools... Programmer
    - Hardware Setup... select USB blaster by double clicking, then close
-   - (If you need permanent writing to the board flash, and have recompiled, remake the jic file by doing File... Convert Programming Files, then Open Conversion Setup Data..., select **adc_board_firmware/coincidence.cof**, then Generate button at bottom)
-   - Add File... **adc_board_firmware/output_files/coincidence.sof** (for temporary testing) or **adc_board_firmware/output_files/coincidence.jic** (for permanent writing to the board flash memory)
+   - (If you need permanent writing to the board flash, and have recompiled, remake the jic files by doing File... Convert Programming Files, then Open Conversion Setup Data..., select **adc_board_firmware/coincidence.cof**, then Generate button at bottom; and the same with **coincidence_compressed.cof** and **coincidence_dualboot.cof**. Or on the command line, in this directory: `quartus_cpf -c coincidence.cof`, `quartus_cpf -c coincidence_compressed.cof`, `quartus_cpf -c coincidence_dualboot.cof`)
+   - Add File... **adc_board_firmware/output_files/coincidence.sof** (for temporary testing) or **adc_board_firmware/output_files/coincidence_dualboot.jic** (for permanent writing to the board flash memory: both firmware images and the marker, see Two firmware images; **coincidence.jic** writes only the factory image, which then keeps running until the software's firmware update installs the application image)
    - Select checkbox Program/Configure
    - Start
 
@@ -343,3 +355,4 @@ Plug in the USB blaster device, go to it in the device manager, and do Update dr
  - For permanent (flash) upload, first copy a [special bridge firmware](https://github.com/drandyhaas/spioverjtag) (used for writing to flash) to a place where openFPGALoader can find it:
    <br><code>sudo cp spiOverJtag_EP4CE30.rbf /usr/local/share/openFPGALoader/</code>
    <br>Then you can do the flash writing: <br><code>openFPGALoader -c libgpiod --pins 26:13:6:19 --fpga-part EP4CE30 -f output_files/coincidence.rbf</code>
+   <br>This writes only the factory image (see Two firmware images): if the flash still has an application image and its marker after this, the factory image starts that; if not, the factory image keeps running until the software's firmware update installs the application image.

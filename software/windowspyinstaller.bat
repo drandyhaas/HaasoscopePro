@@ -14,6 +14,7 @@ mkdir ..\..\HaasoscopePro_Windows
 mkdir "..\..\HaasoscopePro_Windows\adc board firmware"
 mkdir "..\..\HaasoscopePro_Windows\adc board firmware\output_files"
 copy "..\adc board firmware\output_files\coincidence_auto.rpd" "..\..\HaasoscopePro_Windows\adc board firmware\output_files\"
+copy "..\adc board firmware\output_files\coincidence_compressed_auto.rpd" "..\..\HaasoscopePro_Windows\adc board firmware\output_files\"
 
 move dist\HaasoscopeProQt ..\..\HaasoscopePro_Windows\Windows_HaasoscopeProQt
 move dist\dummy_server\dummy_server.exe ..\..\HaasoscopePro_Windows\Windows_HaasoscopeProQt\

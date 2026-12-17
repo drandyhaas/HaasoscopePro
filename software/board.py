@@ -41,6 +41,99 @@ FLASH_ERASE_REPLY = bytes([222, 0, 0, 0])  # the reply to the bulk erase
 # to a flash command that the flash controller didn't finish, after which it resets the flash controller.
 
 
+# Two firmware images (firmware with the two-image boot: see "Two firmware images" in command_processor.v). The factory
+# image, from flash address 0, is written only when updating from firmware that doesn't have two images (and when the
+# flash is bulk erased); at power-up it starts the application image, from APP_START, if the marker after it is there.
+# A firmware update then erases the marker, rewrites the application image and checks it, and writes the marker last:
+# if that's interrupted, the board starts the factory image (its backup firmware) and can be updated again.
+FIRMWARE_FILE = "coincidence_auto.rpd"                # the factory image: the uncompressed configuration
+APPLICATION_FILE = "coincidence_compressed_auto.rpd"  # the application image: the same, compressed
+APP_START = 0x130000           # the application image's flash address
+FLASH_SECTOR = 65536           # bytes in a sector of the EPCS16 (32 of them)
+APP_FIRST_SECTOR = APP_START // FLASH_SECTOR  # 0x13
+MARKER_SECTOR = 0x1F           # the last sector, which holds only the marker
+MARKER_ADDR = MARKER_SECTOR * FLASH_SECTOR
+APP_MAX_SIZE = MARKER_ADDR - APP_START  # 786432 bytes
+MARKER = bytes([0xA5, 0x5A, 0xC3, 0x3C])  # (the same with the bits reversed, as reverse_bits does)
+FLASH_SECTOR_ERASE_REPLY = bytes([224, 0, 0, 0])  # 225: refused (a sector of the factory image, or garbled)
+
+
+class BootStatus:
+    """A board's answer to command 2,24: which firmware image runs, and why. Firmware without two images answers 0
+    (two_images is then False)."""
+    REASONS = ((0x02, "its watchdog ran out"), (0x04, "it couldn't be loaded"), (0x08, "its data is damaged (CRC error)"))
+
+    def __init__(self, word: int):
+        self.word = word
+        self.two_images = bool(word >> 31 & 1)
+        self.known = bool(word >> 30 & 1)        # read from the FPGA's remote update block
+        self.ok = bool(word >> 29 & 1)           # (it answered)
+        self.application = bool(word >> 28 & 1)  # the application image runs (else the factory image)
+        self.marker = bool(word >> 27 & 1)       # the application image is complete
+        self.stay = bool(word >> 26 & 1)         # asked to stay in the factory image (2,24,1)
+        self.pending = bool(word >> 25 & 1)      # the factory image starts the application image in a moment
+        self.factory_writable = bool(word >> 24 & 1)  # (after a bulk erase)
+        self.reason = word >> 16 & 0x1F          # why the factory image was started: bit 0 reloaded (2,19), 1
+        # watchdog, 2 nSTATUS (no or bad application image), 3 CRC error, 4 the nCONFIG button or JTAG; 0 power-up
+
+    @property
+    def application_failed(self) -> bool:
+        """The factory image runs because the application image is missing or didn't start."""
+        return (self.two_images and self.known and self.ok and not self.application and not self.pending
+                and not self.stay and (not self.marker or bool(self.reason & 0x0E)))
+
+    def describe(self) -> str:
+        if not self.two_images:
+            return "has firmware with one image (no backup)"
+        if not self.known or not self.ok:
+            return "runs firmware with a backup, but which of its images runs is unknown (no answer from the FPGA)"
+        if self.application:
+            return "runs its main firmware (and has a backup)"
+        if self.pending:
+            return "runs its backup firmware, and starts its main firmware in a moment"
+        if self.stay:
+            return "runs its backup firmware, as asked"
+        if not self.marker:
+            return "runs its backup firmware: no main firmware is installed (a firmware update didn't finish?)"
+        failed = [text for bit, text in self.REASONS if self.reason & bit]
+        if failed:
+            return f"runs its backup firmware: its main firmware didn't start ({', '.join(failed)})"
+        if self.reason & 0x10:
+            return "runs its backup firmware: it was restarted with its button, or loaded over JTAG"
+        return f"runs its backup firmware (start reason {self.reason})"
+
+
+def boot_status(usb, stay: bool = False) -> BootStatus:
+    """Command 2,24: the board's boot status (see BootStatus). With stay, a board running its factory image stays in it
+    (doesn't start the application image after a reload). Raises FlashError if the board doesn't answer."""
+    usb.send(bytes([2, 24, int(stay), 0, 100, 100, 100, 100]))
+    res = usb.recv(4)
+    if len(res) < 4:
+        raise FlashError("the board didn't answer its boot status")
+    return BootStatus(int.from_bytes(res, "little"))
+
+
+def flash_sector_erase(usb, sector: int):
+    """Erases a 64 kB sector of the flash (firmware with two images; only the sectors from APP_FIRST_SECTOR on). Raises
+    FlashError if the board doesn't confirm it. The erase then takes up to 3 s: see flash_wait."""
+    usb.send(bytes([18, sector, 0, 0, 99, 100, 101, 102]))
+    res = usb.recv(4)
+    if res != FLASH_SECTOR_ERASE_REPLY:
+        raise FlashError(f"the board's reply to the erase of flash sector {sector:#x} was {res.hex() or 'nothing'}")
+
+
+def flash_wait(usb, timeout: float, what: str = "erasing", progress=None):
+    """Waits until the flash isn't busy, calling progress() every 0.1 s meanwhile. Raises FlashError after timeout
+    seconds."""
+    start = time.time()
+    while flash_busy(usb) > 0:
+        if time.time() - start > timeout:
+            raise FlashError(f"the flash was still busy {what} after {timeout} s")
+        time.sleep(.1)
+        if progress:
+            progress()
+
+
 def flash_erase(usb, doprint: bool = False):
     """Sends the command to bulk erase the configuration flash. Raises FlashError if the board doesn't confirm it."""
     usb.send(bytes([17, 0, 0, 0, 99, 100, 101, 102]))
@@ -104,7 +197,7 @@ def flash_write(usb, byte3: int, byte2: int, byte1: int, value_to_write: int, do
         print(f"Flash write response: {res[0]}")
 
 
-def flash_writeall_from_file(usb, filename: str, do_write: bool = True, progress_callback=None) -> bytes:
+def flash_writeall_from_file(usb, filename: str, do_write: bool = True, progress_callback=None, address: int = 0) -> bytes:
     """
     Reads a binary file and writes its entire contents to the flash memory.
 
@@ -113,6 +206,7 @@ def flash_writeall_from_file(usb, filename: str, do_write: bool = True, progress
         filename (str): The path to the binary file (e.g., firmware.rpd).
         do_write (bool): If False, reads the file but does not write to the device.
         progress_callback: Optional callback function(current, total) to report progress.
+        address (int): The flash address of the file's first byte.
 
     Returns:
         The byte contents of the file that was read.
@@ -125,37 +219,48 @@ def flash_writeall_from_file(usb, filename: str, do_write: bool = True, progress
         all_bytes = f.read()
         print(f"Opened {filename} with length {len(all_bytes)} bytes.")
         if do_write:
-            for start in range(0, len(all_bytes), FLASH_WRITE_BATCH):
-                count = min(FLASH_WRITE_BATCH, len(all_bytes) - start)
-                for attempt in range(1, FLASH_WRITE_ATTEMPTS + 1):
-                    problem = _flash_write_batch(usb, all_bytes, start, count)
-                    if problem is None:
-                        break
-                    print(f"Writing flash bytes {start}-{start + count - 1} failed (try {attempt}): {problem}")
-                    # Rewriting the same bytes is fine for the flash. (The firmware never writes a garbled command.)
-                    if not flash_resync(usb):
-                        raise FlashError(f"{problem}, and then the board stopped answering")
-                else:
-                    raise FlashError(problem)
-                if (start + count) % (FLASH_WRITE_BATCH * 50) == 0:
-                    print(f"Wrote byte {start + count} / {len(all_bytes)}")
-                    if progress_callback:
-                        progress_callback(start + count, len(all_bytes))
-            print(f"Finished writing {len(all_bytes)} bytes.")
-            if progress_callback:
-                progress_callback(len(all_bytes), len(all_bytes))
+            flash_write_bytes(usb, all_bytes, address, progress_callback)
     return all_bytes
+
+
+def flash_write_bytes(usb, all_bytes: bytes, address: int = 0, progress_callback=None):
+    """Writes all_bytes to the flash from address on, in batches, each tried up to FLASH_WRITE_ATTEMPTS times.
+
+    Raises:
+        FlashError: if a batch of writes still fails after FLASH_WRITE_ATTEMPTS tries. The board is then resynced and
+            answering, and still runs its old firmware (until it's powered off), so the update can be tried again.
+    """
+    for start in range(0, len(all_bytes), FLASH_WRITE_BATCH):
+        count = min(FLASH_WRITE_BATCH, len(all_bytes) - start)
+        for attempt in range(1, FLASH_WRITE_ATTEMPTS + 1):
+            problem = _flash_write_batch(usb, all_bytes, start, count, address)
+            if problem is None:
+                break
+            print(f"Writing flash bytes {start}-{start + count - 1} failed (try {attempt}): {problem}")
+            # Rewriting the same bytes is fine for the flash. (The firmware never writes a garbled command.)
+            if not flash_resync(usb):
+                raise FlashError(f"{problem}, and then the board stopped answering")
+        else:
+            raise FlashError(problem)
+        if (start + count) % (FLASH_WRITE_BATCH * 50) == 0:
+            print(f"Wrote byte {start + count} / {len(all_bytes)}")
+            if progress_callback:
+                progress_callback(start + count, len(all_bytes))
+    print(f"Finished writing {len(all_bytes)} bytes.")
+    if progress_callback:
+        progress_callback(len(all_bytes), len(all_bytes))
 
 
 FLASH_WRITE_BATCH = 1024  # flash writes sent before their replies are read
 FLASH_WRITE_ATTEMPTS = 3
 
-def _flash_write_batch(usb, all_bytes: bytes, start: int, count: int):
-    """Writes all_bytes[start:start + count] to the flash at address start, and checks that the board confirmed every
-    byte. Returns None if it did, else what went wrong. Stops sending at the first short send, so that the board
-    doesn't get commands out of step."""
+def _flash_write_batch(usb, all_bytes: bytes, start: int, count: int, address: int = 0):
+    """Writes all_bytes[start:start + count] to the flash at address + start, and checks that the board confirmed every
+    byte. Returns None if it did, else what went wrong (with byte numbers in all_bytes). Stops sending at the first
+    short send, so that the board doesn't get commands out of step."""
     for i in range(start, start + count):
-        command = bytes([16, i // 65536, (i // 256) % 256, i % 256, reverse_bits(all_bytes[i]), 100, 101, 102])
+        a = address + i
+        command = bytes([16, a // 65536, (a // 256) % 256, a % 256, reverse_bits(all_bytes[i]), 100, 101, 102])
         sent = usb.send(command)
         if sent != len(command):
             return f"only {sent} of the 8 bytes of the write of byte {i} were sent"
@@ -195,8 +300,9 @@ def flash_read(usb, byte3: int, byte2: int, byte1: int, do_receive: bool = True)
     return 0
 
 
-def flash_readall(usb, progress_callback=None) -> bytearray:
-    """Reads the entire contents of the flash memory. This is a slow operation.
+def flash_readall(usb, progress_callback=None, total_size: int = 1191788, address: int = 0) -> bytearray:
+    """Reads total_size bytes of the flash memory from address on (by default the factory image). This is a slow
+    operation.
 
     Args:
         usb: The USB device handle.
@@ -206,7 +312,6 @@ def flash_readall(usb, progress_callback=None) -> bytearray:
         The byte contents read from flash.
     """
     read_bytes = bytearray()
-    total_size = 1191788
     block_size = 65536  # 256 * 256
     num_blocks = (total_size + block_size - 1) // block_size  # Ceiling division
 
@@ -222,9 +327,8 @@ def flash_readall(usb, progress_callback=None) -> bytearray:
 
         # Send all read commands for the block first
         for addr_in_block in range(reads_this_block):
-            j = addr_in_block // 256
-            i = addr_in_block % 256
-            flash_read(usb, k, j, i, do_receive=False)
+            a = address + bytes_so_far + addr_in_block
+            flash_read(usb, a // 65536, (a // 256) % 256, a % 256, do_receive=False)
 
         # Receive the exact number of expected bytes for this block
         bytes_to_expect = reads_this_block * 4
@@ -242,6 +346,22 @@ def flash_readall(usb, progress_callback=None) -> bytearray:
     if progress_callback:
         progress_callback(num_blocks, num_blocks)
     return read_bytes
+
+
+def flash_marker_ok(usb) -> bool:
+    """Whether the marker after the application image (see APP_START) is in the flash."""
+    return flash_readall(usb, total_size=len(MARKER), address=MARKER_ADDR) == MARKER
+
+
+def flash_write_marker(usb):
+    """Writes the marker after the application image (see APP_START), once that is written and checked, and reads it
+    back. Raises FlashError if that doesn't work."""
+    try:
+        flash_write_bytes(usb, MARKER, MARKER_ADDR)
+    except FlashError as e:
+        raise FlashError(f"writing the marker after the firmware: {e}") from None
+    if not flash_marker_ok(usb):
+        raise FlashError("the marker after the firmware didn't read back right")
 
 
 def adf4350(usb, freq: float, phase: Union[int, None], r_counter: int = 1,

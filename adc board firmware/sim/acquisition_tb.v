@@ -110,13 +110,15 @@ module acquisition_tb;
     .wrclock(clklvds), .wren(ram_wr), .q(ram_q));
 
   wire pllreset, clkswitch, reloadflash, flash_reset;
-  command_processor cp (
+  // (no flash or remote update block: the startup's boot check gives up quickly and runs this image)
+  command_processor #(.BOOTSEL_TIMEOUT(20'd2000), .RU_TIMEOUT(20'd500)) cp (
     .rstn(1'b1), .clk(clk), .clk50(clk50),
     .i_tready(i_tready), .i_tvalid(i_tvalid), .i_tdata(i_tdata),
     .o_tready(o_tready), .o_tvalid(o_tvalid), .o_tdata(o_tdata), .o_tkeep(o_tkeep), .o_tlast(o_tlast),
     .pllreset(pllreset), .clkswitch(clkswitch), .spirx(8'd0), .spitxready(1'b1), .spirxdv(1'b1), .lockinfo(4'd1),
     .ram_rd_address(ram_rd_address), .lvdsbitsin(ram_q), .overrange(4'd0), .boardin(8'd0), .lvdsin_spare(1'b0),
     .flash_reset(flash_reset), .flash_busy(1'b0), .flash_data_valid(1'b0), .flash_dataout(8'd0), .reloadflash(reloadflash),
+    .ru_busy(1'b0), .ru_data_out(29'd0),
     .neo_color(neo_color),
     .lowerthresh(lowerthresh), .upperthresh(upperthresh), .lengthtotake(lengthtotake), .prelengthtotake(prelengthtotake),
     .triggerlive(triggerlive), .didreadout(didreadout), .triggertype(triggertype), .triggerToT(triggerToT),

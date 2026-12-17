@@ -130,10 +130,11 @@ def main():
         missing = [n for n in needed if not os.path.isfile(os.path.join(app_dir, n))]
         check(not missing, f"{os_name}_HaasoscopeProQt has {', '.join(needed)}" + (f": missing {missing}" if missing else ""))
 
-        rpd = os.path.join("adc board firmware", "output_files", "coincidence_auto.rpd")
-        packaged_rpd = os.path.join(root, rpd)
-        check(os.path.isfile(packaged_rpd) and sha256(packaged_rpd) == sha256(os.path.join(REPO, rpd)),
-              f"{rpd} is the repository's firmware")
+        for name in ("coincidence_auto.rpd", "coincidence_compressed_auto.rpd"):  # (the factory and application images)
+            rpd = os.path.join("adc board firmware", "output_files", name)
+            packaged_rpd = os.path.join(root, rpd)
+            check(os.path.isfile(packaged_rpd) and sha256(packaged_rpd) == sha256(os.path.join(REPO, rpd)),
+                  f"{rpd} is the repository's firmware")
         if os_name == "Linux":
             check(os.path.isfile(os.path.join(root, "adc board firmware", "blaster.rules")), "blaster.rules is there")
         if failures:

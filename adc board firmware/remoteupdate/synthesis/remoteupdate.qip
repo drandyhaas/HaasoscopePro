@@ -2,7 +2,7 @@ set_global_assignment -entity "remoteupdate" -library "remoteupdate" -name IP_TO
 set_global_assignment -entity "remoteupdate" -library "remoteupdate" -name IP_TOOL_VERSION "23.1"
 set_global_assignment -entity "remoteupdate" -library "remoteupdate" -name IP_TOOL_ENV "Qsys"
 set_global_assignment -library "remoteupdate" -name SOPCINFO_FILE [file join $::quartus(qip_path) "../../remoteupdate.sopcinfo"]
-set_global_assignment -entity "remoteupdate" -library "remoteupdate" -name SLD_INFO "QSYS_NAME remoteupdate HAS_SOPCINFO 1 GENERATION_ID 1757505605"
+set_global_assignment -entity "remoteupdate" -library "remoteupdate" -name SLD_INFO "QSYS_NAME remoteupdate HAS_SOPCINFO 1 GENERATION_ID 1797500508"
 set_global_assignment -library "remoteupdate" -name MISC_FILE [file join $::quartus(qip_path) "../remoteupdate.cmp"]
 set_global_assignment -library "remoteupdate" -name SLD_FILE [file join $::quartus(qip_path) "remoteupdate.debuginfo"]
 set_global_assignment -entity "remoteupdate" -library "remoteupdate" -name IP_TARGETED_DEVICE_FAMILY "Cyclone IV E"
@@ -15,7 +15,7 @@ set_global_assignment -entity "remoteupdate" -library "remoteupdate" -name IP_CO
 set_global_assignment -entity "remoteupdate" -library "remoteupdate" -name IP_COMPONENT_REPORT_HIERARCHY "On"
 set_global_assignment -entity "remoteupdate" -library "remoteupdate" -name IP_COMPONENT_INTERNAL "Off"
 set_global_assignment -entity "remoteupdate" -library "remoteupdate" -name IP_COMPONENT_VERSION "MS4w"
-set_global_assignment -entity "remoteupdate" -library "remoteupdate" -name IP_COMPONENT_PARAMETER "QVVUT19HRU5FUkFUSU9OX0lE::MTc1NzUwNTYwNQ==::QXV0byBHRU5FUkFUSU9OX0lE"
+set_global_assignment -entity "remoteupdate" -library "remoteupdate" -name IP_COMPONENT_PARAMETER "QVVUT19HRU5FUkFUSU9OX0lE::MTc5NzUwMDUwOA==::QXV0byBHRU5FUkFUSU9OX0lE"
 set_global_assignment -entity "remoteupdate" -library "remoteupdate" -name IP_COMPONENT_PARAMETER "QVVUT19ERVZJQ0VfRkFNSUxZ::Q3ljbG9uZSBJViBF::QXV0byBERVZJQ0VfRkFNSUxZ"
 set_global_assignment -entity "remoteupdate" -library "remoteupdate" -name IP_COMPONENT_PARAMETER "QVVUT19ERVZJQ0U=::RVA0Q0UzMEYyM0M2::QXV0byBERVZJQ0U="
 set_global_assignment -entity "remoteupdate" -library "remoteupdate" -name IP_COMPONENT_PARAMETER "QVVUT19ERVZJQ0VfU1BFRURHUkFERQ==::Ng==::QXV0byBERVZJQ0VfU1BFRURHUkFERQ=="
@@ -34,7 +34,7 @@ set_global_assignment -entity "remoteupdate_remote_update_0" -library "remoteupd
 set_global_assignment -entity "remoteupdate_remote_update_0" -library "remoteupdate" -name IP_COMPONENT_PARAMETER "Q0JYX0FVVE9fQkxBQ0tCT1g=::QUxM::Q0JYX0FVVE9fQkxBQ0tCT1g="
 set_global_assignment -entity "remoteupdate_remote_update_0" -library "remoteupdate" -name IP_COMPONENT_PARAMETER "b3BlcmF0aW9uX21vZGU=::UkVNT1RF::V2hpY2ggb3BlcmF0aW9uIG1vZGUgd2lsbCB5b3UgYmUgdXNpbmc/"
 set_global_assignment -entity "remoteupdate_remote_update_0" -library "remoteupdate" -name IP_COMPONENT_PARAMETER "R1VJX2NvbmZpZ19kZXZpY2U=::RVBDUzE2::V2hpY2ggY29uZmlndXJhdGlvbiBkZXZpY2Ugd2lsbCB5b3UgYmUgdXNpbmc/"
-set_global_assignment -entity "remoteupdate_remote_update_0" -library "remoteupdate" -name IP_COMPONENT_PARAMETER "bV9zdXBwb3J0X3dyaXRlX2NvbmZpZ19jaGVjaw==::ZmFsc2U=::QWRkIHN1cHBvcnQgZm9yIHdyaXRpbmcgY29uZmlndXJhdGlvbiBwYXJhbWV0ZXJz"
+set_global_assignment -entity "remoteupdate_remote_update_0" -library "remoteupdate" -name IP_COMPONENT_PARAMETER "bV9zdXBwb3J0X3dyaXRlX2NvbmZpZ19jaGVjaw==::dHJ1ZQ==::QWRkIHN1cHBvcnQgZm9yIHdyaXRpbmcgY29uZmlndXJhdGlvbiBwYXJhbWV0ZXJz"
 set_global_assignment -entity "remoteupdate_remote_update_0" -library "remoteupdate" -name IP_COMPONENT_PARAMETER "Y2hlY2tfYXZhbG9uX2ludGVyZmFjZQ==::ZmFsc2U=::QWRkIHN1cHBvcnQgZm9yIEF2YWxvbiBJbnRlcmZhY2U="
 set_global_assignment -entity "remoteupdate_remote_update_0" -library "remoteupdate" -name IP_COMPONENT_PARAMETER "Y2hlY2tfYXBwX3BvZg==::ZmFsc2U=::RW5hYmxlIHJlY29uZmlnIFBPRiBjaGVja2luZw=="
 set_global_assignment -entity "remoteupdate_remote_update_0" -library "remoteupdate" -name IP_COMPONENT_PARAMETER "Y29uZmlnX2RldmljZV9hZGRyX3dpZHRo::MjQ=::Y29uZmlnX2RldmljZV9hZGRyX3dpZHRo"
@@ -54,7 +54,7 @@ set_global_assignment -entity "altera_remote_update_core" -library "remoteupdate
 set_global_assignment -entity "altera_remote_update_core" -library "remoteupdate" -name IP_COMPONENT_PARAMETER "Q0JYX0FVVE9fQkxBQ0tCT1g=::QUxM::Q0JYX0FVVE9fQkxBQ0tCT1g="
 set_global_assignment -entity "altera_remote_update_core" -library "remoteupdate" -name IP_COMPONENT_PARAMETER "b3BlcmF0aW9uX21vZGU=::UkVNT1RF::V2hpY2ggb3BlcmF0aW9uIG1vZGUgd2lsbCB5b3UgYmUgdXNpbmc/"
 set_global_assignment -entity "altera_remote_update_core" -library "remoteupdate" -name IP_COMPONENT_PARAMETER "R1VJX2NvbmZpZ19kZXZpY2U=::RVBDUzE2::V2hpY2ggY29uZmlndXJhdGlvbiBkZXZpY2Ugd2lsbCB5b3UgYmUgdXNpbmc/"
-set_global_assignment -entity "altera_remote_update_core" -library "remoteupdate" -name IP_COMPONENT_PARAMETER "bV9zdXBwb3J0X3dyaXRlX2NvbmZpZ19jaGVjaw==::ZmFsc2U=::QWRkIHN1cHBvcnQgZm9yIHdyaXRpbmcgY29uZmlndXJhdGlvbiBwYXJhbWV0ZXJz"
+set_global_assignment -entity "altera_remote_update_core" -library "remoteupdate" -name IP_COMPONENT_PARAMETER "bV9zdXBwb3J0X3dyaXRlX2NvbmZpZ19jaGVjaw==::dHJ1ZQ==::QWRkIHN1cHBvcnQgZm9yIHdyaXRpbmcgY29uZmlndXJhdGlvbiBwYXJhbWV0ZXJz"
 set_global_assignment -entity "altera_remote_update_core" -library "remoteupdate" -name IP_COMPONENT_PARAMETER "Y2hlY2tfYXBwX3BvZg==::ZmFsc2U=::RW5hYmxlIHJlY29uZmlnIFBPRiBjaGVja2luZw=="
 set_global_assignment -entity "altera_remote_update_core" -library "remoteupdate" -name IP_COMPONENT_PARAMETER "Y29uZmlnX2RldmljZV9hZGRyX3dpZHRo::MjQ=::Y29uZmlnX2RldmljZV9hZGRyX3dpZHRo"
 set_global_assignment -entity "altera_remote_update_core" -library "remoteupdate" -name IP_COMPONENT_PARAMETER "aXNfZXBjcQ==::ZmFsc2U=::aXNfZXBjcQ=="

@@ -46,7 +46,7 @@ module command_processor (
    input wire        lvdsin_spare,
    output reg        lvdsout_spare=0,
    input wire        clk50, // needed while doing pllreset
-   output reg        clk_over_4, // clock output for flash and RGB LEDs
+   output reg        clk_over_4 = 0, // clock output for flash and RGB LEDs (and the remote update block)
 
    // for flash firmware updating
    output reg [23:0] flash_addr,
@@ -59,6 +59,16 @@ module command_processor (
    input             flash_busy,
    input             flash_data_valid,
    input [7:0]       flash_dataout,
+   output reg        flash_sector_erase = 0,
+
+   // the remote update block, which starts the application image (see "Two firmware images" below)
+   output reg  [2:0] ru_param = 0,
+   output reg        ru_read_param = 0,
+   output reg  [1:0] ru_read_source = 0,
+   output reg        ru_write_param = 0,
+   output reg [23:0] ru_data_in = 0,
+   input             ru_busy,
+   input      [28:0] ru_data_out,
    
    // to turn control LVDS clk off
    output reg clkout_ena=1,
@@ -86,7 +96,7 @@ module command_processor (
    output reg [1:0]  firstlast,
    output reg [7:0]  trigger_options [2], // trigger_delay, trigger_holdoff
    
-   output reg reloadflash=0,
+   output wire reloadflash, // the remote update block's reconfig input
    
    // synced inputs from triggerer
    input [7:0]    acqstate,
@@ -132,7 +142,7 @@ assign debugout[11]= fanon; // the cooling fan (could be PWM'ed for finer contro
 // other 7 boardout's are for controlling relays
 
 // variables in clk domain, reading out of the RAM buffer
-localparam [3:0] INIT=4'd0, RX=4'd1, PROCESS=4'd2, TX_DATA_CONST=4'd3, TX_DATA1=4'd4, TX_DATA2=4'd5, TX_DATA3=4'd6, TX_DATA4=4'd7, PLLCLOCK=4'd8, BOOTUP=4'd9;
+localparam [3:0] INIT=4'd0, RX=4'd1, PROCESS=4'd2, TX_DATA_CONST=4'd3, TX_DATA1=4'd4, TX_DATA2=4'd5, TX_DATA3=4'd6, TX_DATA4=4'd7, PLLCLOCK=4'd8, BOOTUP=4'd9, BOOTSEL=4'd10;
 reg [ 3:0]  state = INIT;
 reg         didbootup = 0;
 integer     watchdog_counter = 0;
@@ -150,6 +160,46 @@ reg [31:0]  idle_timer = 0;              // clocks since the last command
 reg [6:0]   flash_reset_hold = 0;        // >0: flash controller held in reset
 reg [7:0]   flash_timeout_count = 0, idle_reset_count = 0; // (read with command 2, 23)
 reg [7:0]   garbled_count = 0; // commands refused for their padding (read with command 2, 23)
+
+// Two firmware images. The configuration flash (EPCS16: 32 sectors of 64 kB) holds
+//   0x000000-0x12FFFF  the factory image, uncompressed. The FPGA always starts it at power-up. It is written only after
+//                      a bulk erase (command 17), so writing the application image can't damage it.
+//   0x130000-0x1EFFFF  the application image, compressed (written after sector erases, command 18)
+//   0x1F0000           the application image's marker, A5 5A C3 3C: written last, after the image was written and read
+//                      back, and erased first when an update starts. (These bytes read the same with their bits
+//                      reversed, as the software sends flash bytes.)
+// The factory image starts the application image if the marker is there and the FPGA was just powered up (status 0),
+// or the application image asked to be reloaded (command 2,19; status 1): then after a second, in which command 2,24,1
+// keeps the factory image running. It stays after any other start: the application image failed to load (no image:
+// nSTATUS, a damaged one: CRC error) or its watchdog ran out, the nCONFIG button (SW3) was pressed, or it was loaded over
+// JTAG. So a failed or interrupted update leaves the factory image running, and the board answers over USB.
+localparam [23:0] APP_START = 24'h130000;
+localparam [7:0]  APP_FIRST_SECTOR = 8'h13, MARKER_SECTOR = 8'h1F;
+localparam [23:0] MARKER_ADDR = 24'h1F0000;
+parameter  [31:0] BOOT_WINDOW = 32'd50_000_000;  // 1 s at 50 MHz: a reload from the application image waits this long
+parameter  [19:0] BOOTSEL_TIMEOUT = 20'd1_000_000; // 20 ms: the flash or the remote update block didn't answer at startup
+parameter  [19:0] RU_TIMEOUT = 20'd100_000;      // 2 ms: the remote update block didn't take or finish a read or write
+reg         bootseldone = 0, markerdone = 0, marker_ok = 1; // the marker was read at startup, and was there
+reg [1:0]   markerbyte = 0;
+reg [19:0]  bootsel_timer = 0;
+reg         factory_unlocked = 0; // a bulk erase was done since startup: the factory image's part may be written
+reg         reload_cmd = 0;       // command 2,19 (carried out by the remote update control below)
+reg         boot_stay = 0;        // command 2,24,1: keep the factory image running
+// remote update control (its own always block, below)
+reg [3:0]   rustate = 0, rureturn = 0;
+reg [19:0]  rutimer = 0;
+reg [2:0]   ru_idlecount = 0;
+reg [31:0]  window_timer = 0;
+reg         ru_ready = 0, ru_ok = 0, ru_fail = 0; // the boot status was read, and the block answered
+reg [1:0]   ru_mode = 0;          // 0: the factory image runs; 1 (3 with its watchdog on): the application image
+reg [4:0]   ru_reason = 0;        // why the factory image was started (bit 0: reload from the application, 1: its
+                                  // watchdog, 2: nSTATUS (no image), 3: CRC error, 4: the nCONFIG pin or JTAG)
+reg [28:0]  ru_value = 0;
+reg         jump_pending = 0, boot_reconfig = 0;
+assign      reloadflash = boot_reconfig;
+wire [31:0] boot_status = {1'b1, ru_ready, ru_ok, ru_mode != 2'd0, markerdone & marker_ok, boot_stay, jump_pending,
+                           factory_unlocked, ru_mode, 1'b0, ru_reason, 16'd0}; // (command 2,24)
+wire [7:0]  marker_byte = markerbyte == 2'd0 ? 8'hA5 : markerbyte == 2'd1 ? 8'h5A : markerbyte == 2'd2 ? 8'hC3 : 8'h3C;
 reg [ 3:0]  rx_counter = 0;
 reg [ 7:0]  rx_data[7:0];
 integer     length = 0;
@@ -287,7 +337,9 @@ always @ (posedge clk) begin
       flash_read <= 1'b0;
       flash_write <= 1'b0;
       flash_bulk_erase <= 1'b0;
+      flash_sector_erase <= 1'b0;
       if (didbootup) state <= RX;
+      else if (!bootseldone) state <= BOOTSEL;
       else state <= BOOTUP;
    end
 
@@ -400,7 +452,7 @@ always @ (posedge clk) begin
          19: begin // reload the firmware from flash: only with the padding the software sends (2,19,1,0,100,100,100,100),
                    // so that garbled data (e.g. a firmware upload that got out of step) can't load a half-written flash
             if (rx_data[3]==0 && rx_data[4]==100 && rx_data[5]==100 && rx_data[6]==100 && rx_data[7]==100) begin
-               reloadflash <= rx_data[2][0];
+               reload_cmd <= rx_data[2][0]; // (the factory image starts the application image, see "Two firmware images")
                o_tdata <= 999;
             end
             else o_tdata <= 998;
@@ -428,6 +480,17 @@ always @ (posedge clk) begin
          end
          22: o_tdata <= watchdog_counter;
          23: o_tdata <= {8'd0, garbled_count, flash_timeout_count, idle_reset_count}; // safeguard counters
+         24: begin // which firmware image runs and why (boot_status), or keep the factory image running
+                   // (padding 2,24,<0: just read, 1: stay>,0,100,100,100,100)
+            if (rx_data[3]==0 && rx_data[4]==100 && rx_data[5]==100 && rx_data[6]==100 && rx_data[7]==100) begin
+               if (rx_data[2]==8'd1) boot_stay <= 1'b1;
+               o_tdata <= boot_status;
+            end
+            else begin
+               `COUNT_GARBLED
+               o_tdata <= `GARBLED_REPLY;
+            end
+         end
          default: o_tdata <= 0;
          endcase
          `SEND_STD_USB_RESPONSE
@@ -715,8 +778,11 @@ always @ (posedge clk) begin
             if (flashbusycounter==4) begin // wait for data and addr to register
                flashbusycounter<=0;
                if (rx_data[5]==100 && rx_data[6]==101 && rx_data[7]==102) begin
-                  flash_write <= 1'b1;
-                  flashstate <= 4'd2;
+                  if (factory_unlocked || flash_addr >= APP_START) begin
+                     flash_write <= 1'b1;
+                     flashstate <= 4'd2;
+                  end
+                  else flashstate <= 4'd5; // not done: the factory image's part, without a bulk erase first
                end
                else flashstate <= 4'd4; // not done: the command is garbled
             end
@@ -742,6 +808,11 @@ always @ (posedge clk) begin
             o_tdata <= {8'd0, 8'd0, 8'd0, 8'd201};
             `SEND_STD_USB_RESPONSE
          end
+         5 : begin // the factory image's part, nothing written
+            flashstate <= 4'd0;
+            o_tdata <= {8'd0, 8'd0, 8'd0, 8'd202};
+            `SEND_STD_USB_RESPONSE
+         end
          default : flashstate <= 4'd0;
          endcase
       end
@@ -754,6 +825,7 @@ always @ (posedge clk) begin
                   flashbusycounter<=0;
                   if (rx_data[5]==100 && rx_data[6]==101 && rx_data[7]==102) begin
                      flash_bulk_erase <= 1'b1;
+                     factory_unlocked <= 1'b1; // (the factory image is gone now, so it may be written)
                      flashstate <= 4'd1;
                   end
                   else flashstate <= 4'd3; // not done: the command is garbled
@@ -779,6 +851,52 @@ always @ (posedge clk) begin
          3 : begin // garbled command, nothing erased
             flashstate <= 4'd0;
             o_tdata <= {8'd0, 8'd0, 8'd0, 8'd223};
+            `SEND_STD_USB_RESPONSE
+         end
+         default : flashstate <= 4'd0;
+         endcase
+      end
+
+      18 : begin // erase a sector of the application image's part of the flash (padding 18,<sector 0x13-0x1F>,0,0,99,100,101,102)
+         case (flashstate)
+         0 : begin
+            if (!flash_busy && flash_reset_hold == 0) begin // (not while the flash controller is being reset)
+               flash_addr <= {rx_data[1], 16'd0};
+               if (flashbusycounter==12) begin // wait for flash to not be busy, then start (and for the address to register)
+                  flashbusycounter<=0;
+                  if (rx_data[2]==0 && rx_data[3]==0 && rx_data[4]==99 && rx_data[5]==100 && rx_data[6]==101 && rx_data[7]==102) begin
+                     if (rx_data[1] >= APP_FIRST_SECTOR && rx_data[1] <= MARKER_SECTOR) begin
+                        flash_sector_erase <= 1'b1;
+                        flashstate <= 4'd1;
+                     end
+                     else flashstate <= 4'd3; // not done: a sector of the factory image
+                  end
+                  else begin // not done: the command is garbled
+                     `COUNT_GARBLED
+                     flashstate <= 4'd3;
+                  end
+               end
+               else flashbusycounter <= flashbusycounter+4'd1;
+            end
+         end
+         1 : begin
+            if (flash_busy) begin // once busy, erase has started
+               if (flashbusycounter==12) begin // wait for erase to start
+                  flashbusycounter<=0;
+                  flash_sector_erase <= 1'b0;
+                  flashstate <= 4'd2;
+               end
+               else flashbusycounter <= flashbusycounter+4'd1;
+            end
+         end
+         2 : begin // we'll return immediately, future operations will wait for busy to be deasserted
+            flashstate <= 4'd0;
+            o_tdata <= {8'd0, 8'd0, 8'd0, 8'd224};
+            `SEND_STD_USB_RESPONSE
+         end
+         3 : begin // nothing erased
+            flashstate <= 4'd0;
+            o_tdata <= {8'd0, 8'd0, 8'd0, 8'd225};
             `SEND_STD_USB_RESPONSE
          end
          default : flashstate <= 4'd0;
@@ -923,6 +1041,61 @@ always @ (posedge clk) begin
       end
    end
 
+   BOOTSEL : begin // runs once at startup, before BOOTUP: reads the application image's marker, and waits for the boot
+                   // status (see "Two firmware images"), staying here if the application image is about to be started
+      if (!markerdone) begin
+         case (flashstate)
+         0 : begin
+            if (!flash_busy && flash_reset_hold == 0) begin
+               flash_addr <= MARKER_ADDR + markerbyte;
+               if (flashbusycounter==8) begin // (as in command 15)
+                  flashbusycounter<=0;
+                  flash_rden <= 1'b1;
+                  flash_read <= 1'b1;
+                  flashstate <= 4'd1;
+               end
+               else flashbusycounter <= flashbusycounter+4'd1;
+            end
+         end
+         1 : begin
+            if (flash_busy) begin
+               if (flashbusycounter==4) begin
+                  flashbusycounter<=0;
+                  flash_rden <= 1'b0;
+                  flash_read <= 1'b0;
+                  flashstate <= 4'd2;
+               end
+               else flashbusycounter <= flashbusycounter+4'd1;
+            end
+         end
+         2 : begin
+            if (flash_data_valid) begin
+               if (flash_dataout != marker_byte) marker_ok <= 1'b0;
+               markerbyte <= markerbyte + 2'd1;
+               if (markerbyte == 2'd3) markerdone <= 1'b1;
+               flashstate <= 4'd0;
+            end
+         end
+         default : flashstate <= 4'd0;
+         endcase
+      end
+      else if (ru_ready && !(ru_ok && ru_mode == 2'd0 && marker_ok && ru_reason == 5'd0)) begin
+         bootseldone <= 1'b1; // not starting the application image now
+         state <= INIT;
+      end
+      if (bootsel_timer == BOOTSEL_TIMEOUT) begin // the flash or the remote update block didn't answer, or the
+         if (!markerdone) marker_ok <= 1'b0;      // application image wasn't started: run this one
+         markerdone <= 1'b1;
+         bootseldone <= 1'b1;
+         flashstate <= 4'd0;
+         flashbusycounter <= 0;
+         flash_rden <= 1'b0;
+         flash_read <= 1'b0;
+         state <= INIT;
+      end
+      else bootsel_timer <= bootsel_timer + 20'd1;
+   end
+
    BOOTUP : begin // runs once at startup
       didbootup <= 1'b1;
 
@@ -951,7 +1124,7 @@ always @ (posedge clk) begin
 
    // A flash command that has waited too long for the flash controller: abort it with an error reply, and reset the
    // flash controller, so the board keeps answering and the firmware upload can be tried again
-   if (state == PROCESS && (rx_data[0] == 15 || rx_data[0] == 16 || rx_data[0] == 17)) begin
+   if (state == PROCESS && (rx_data[0] == 15 || rx_data[0] == 16 || rx_data[0] == 17 || rx_data[0] == 18)) begin
       if (flash_timer >= FLASH_TIMEOUT) begin
          flash_timer <= 0;
          flashstate <= 0;
@@ -960,6 +1133,7 @@ always @ (posedge clk) begin
          flash_read <= 1'b0;
          flash_write <= 1'b0;
          flash_bulk_erase <= 1'b0;
+         flash_sector_erase <= 1'b0;
          flash_reset_hold <= 7'd127;
          flash_timeout_count <= flash_timeout_count + 8'd1;
          o_tdata <= 32'hEE0000EE;
@@ -976,6 +1150,130 @@ always @ (posedge clk) begin
       o_tvalid <= 1'b0;
       state <= INIT;
    end
+end
+
+// Remote update control (see "Two firmware images"): reads which image runs and why at startup, starts the application
+// image when the factory image should, and carries out command 2,19 (the factory image then starts the application
+// image, the application image reloads, so the factory image starts again). Its reads and writes take 47-62 cycles of
+// its clock (clk_over_4); data_out is valid once busy falls.
+localparam [3:0] RU_START=4'd0, RU_GOTMODE=4'd1, RU_GOTREASON=4'd2, RU_READY=4'd3, RU_WDOFF=4'd4, RU_BOOTADDR=4'd5,
+                 RU_RECONFIG=4'd6, RU_WAITBUSY=4'd7, RU_WAITIDLE=4'd8;
+always @ (posedge clk) begin
+   case (rustate)
+   RU_START : begin // once the block is out of its power-up state: read which image runs
+      if (ru_busy || flash_reset) rutimer <= 0;
+      else if (rutimer == 20'd1000) begin
+         rutimer <= 0;
+         ru_param <= 3'b000; // the current state's mode
+         ru_read_source <= 2'b00;
+         ru_read_param <= 1'b1;
+         ru_fail <= 1'b0;
+         rureturn <= RU_GOTMODE;
+         rustate <= RU_WAITBUSY;
+      end
+      else rutimer <= rutimer + 20'd1;
+   end
+   RU_WAITBUSY : begin // a read or write was asked for: wait until the block takes it
+      if (ru_busy) begin
+         ru_read_param <= 1'b0;
+         ru_write_param <= 1'b0;
+         rutimer <= 0;
+         ru_idlecount <= 0;
+         rustate <= RU_WAITIDLE;
+      end
+      else if (rutimer == RU_TIMEOUT) begin
+         ru_read_param <= 1'b0;
+         ru_write_param <= 1'b0;
+         rutimer <= 0;
+         ru_fail <= 1'b1;
+         rustate <= rureturn;
+      end
+      else rutimer <= rutimer + 20'd1;
+   end
+   RU_WAITIDLE : begin // and until it's done
+      if (ru_busy) begin
+         ru_idlecount <= 0;
+         if (rutimer == RU_TIMEOUT) begin
+            rutimer <= 0;
+            ru_fail <= 1'b1;
+            rustate <= rureturn;
+         end
+         else rutimer <= rutimer + 20'd1;
+      end
+      else if (ru_idlecount == 3'd7) begin
+         rutimer <= 0;
+         ru_value <= ru_data_out;
+         rustate <= rureturn;
+      end
+      else ru_idlecount <= ru_idlecount + 3'd1;
+   end
+   RU_GOTMODE : begin
+      if (ru_fail) begin // (ru_ok stays 0: nothing is started)
+         ru_ready <= 1'b1;
+         rustate <= RU_READY;
+      end
+      else begin
+         ru_mode <= ru_value[1:0];
+         if (ru_value[1:0] == 2'd0) begin // the factory image: read why it was started
+            ru_param <= 3'b111; // the reconfiguration trigger conditions
+            ru_read_source <= 2'b01; // of the last reconfiguration
+            ru_read_param <= 1'b1;
+            rureturn <= RU_GOTREASON;
+            rustate <= RU_WAITBUSY;
+         end
+         else begin
+            ru_ok <= 1'b1;
+            ru_ready <= 1'b1;
+            rustate <= RU_READY;
+         end
+      end
+   end
+   RU_GOTREASON : begin
+      if (!ru_fail) begin
+         ru_reason <= ru_value[4:0];
+         ru_ok <= 1'b1;
+      end
+      ru_ready <= 1'b1;
+      rustate <= RU_READY;
+   end
+   RU_READY : begin
+      if (reload_cmd) begin // command 2,19
+         jump_pending <= 1'b0;
+         if (ru_ok && ru_mode == 2'd0) rustate <= RU_WDOFF; // the factory image: start the application image
+         else rustate <= RU_RECONFIG; // the application image: reload (the factory image starts)
+      end
+      else if (ru_ok && ru_mode == 2'd0 && markerdone && marker_ok && !boot_stay) begin
+         if (ru_reason == 5'd0) begin // powered up: start the application image right away (while BOOTSEL waits)
+            if (state == BOOTSEL) rustate <= RU_WDOFF;
+         end
+         else if (ru_reason == 5'd1) begin // the application image reloaded: start it again after a second
+            jump_pending <= 1'b1;
+            if (window_timer < BOOT_WINDOW) window_timer <= window_timer + 32'd1;
+            else if (state == RX && rx_counter == 0) rustate <= RU_WDOFF; // (between commands)
+         end
+      end
+      else jump_pending <= 1'b0;
+   end
+   RU_WDOFF : begin // the application image's watchdog off: it's on by default, and the application doesn't reset it
+      ru_param <= 3'b011;
+      ru_data_in <= 24'd0;
+      ru_write_param <= 1'b1;
+      ru_fail <= 1'b0;
+      rureturn <= RU_BOOTADDR;
+      rustate <= RU_WAITBUSY;
+   end
+   RU_BOOTADDR : begin // where the application image starts (its byte address, the low two bits 0)
+      ru_param <= 3'b100;
+      ru_data_in <= APP_START;
+      ru_write_param <= 1'b1;
+      rureturn <= RU_RECONFIG;
+      rustate <= RU_WAITBUSY;
+   end
+   RU_RECONFIG : begin // (also if a write failed: then the factory image comes back, with the reason)
+      boot_reconfig <= 1'b1; // held: the block starts the reconfiguration once it's idle
+   end
+   default : rustate <= RU_START;
+   endcase
 end
 
 // fan PWM control

@@ -12,7 +12,9 @@ module remoteupdate (
 		input  wire [1:0]  read_source, // read_source.read_source
 		input  wire        reconfig,    //    reconfig.reconfig
 		input  wire        reset,       //       reset.reset
-		input  wire        reset_timer  // reset_timer.reset_timer
+		input  wire        reset_timer, // reset_timer.reset_timer
+		input  wire        write_param, // write_param.write_param
+		input  wire [23:0] data_in      //     data_in.data_in
 	);
 
 	remoteupdate_remote_update_0 remote_update_0 (
@@ -22,6 +24,8 @@ module remoteupdate (
 		.read_param  (read_param),  //  read_param.read_param
 		.reconfig    (reconfig),    //    reconfig.reconfig
 		.reset_timer (reset_timer), // reset_timer.reset_timer
+		.write_param (write_param), // write_param.write_param
+		.data_in     (data_in),     //     data_in.data_in
 		.read_source (read_source), // read_source.read_source
 		.clock       (clock),       //       clock.clk
 		.reset       (reset)        //       reset.reset

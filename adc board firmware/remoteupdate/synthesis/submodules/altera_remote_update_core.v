@@ -1,4 +1,4 @@
-//altremote_update CBX_AUTO_BLACKBOX="ALL" CBX_SINGLE_OUTPUT_FILE="ON" check_app_pof="false" config_device_addr_width=24 DEVICE_FAMILY="Cyclone IV E" in_data_width=24 is_epcq="false" operation_mode="remote" out_data_width=29 busy clock ctl_nupdt data_out param read_param read_source reconfig reset reset_timer
+//altremote_update CBX_AUTO_BLACKBOX="ALL" CBX_SINGLE_OUTPUT_FILE="ON" check_app_pof="false" config_device_addr_width=24 DEVICE_FAMILY="Cyclone IV E" in_data_width=24 is_epcq="false" operation_mode="remote" out_data_width=29 busy clock ctl_nupdt data_in data_out param read_param read_source reconfig reset reset_timer write_param
 //VERSION_BEGIN 23.1 cbx_altremote_update 2024:05:14:17:57:38:SC cbx_cycloneii 2024:05:14:17:57:38:SC cbx_lpm_add_sub 2024:05:14:17:57:38:SC cbx_lpm_compare 2024:05:14:17:57:38:SC cbx_lpm_counter 2024:05:14:17:57:37:SC cbx_lpm_decode 2024:05:14:17:57:37:SC cbx_lpm_shiftreg 2024:05:14:17:57:38:SC cbx_mgl 2024:05:14:17:57:46:SC cbx_nadder 2024:05:14:17:57:38:SC cbx_nightfury 2024:05:14:17:57:37:SC cbx_stratix 2024:05:14:17:57:38:SC cbx_stratixii 2024:05:14:17:57:38:SC  VERSION_END
 // synthesis VERILOG_INPUT_VERSION VERILOG_2001
 // altera message_off 10463
@@ -32,16 +32,19 @@ module  altera_remote_update_core
 	busy,
 	clock,
 	ctl_nupdt,
+	data_in,
 	data_out,
 	param,
 	read_param,
 	read_source,
 	reconfig,
 	reset,
-	reset_timer) /* synthesis synthesis_clearbox=1 */;
+	reset_timer,
+	write_param) /* synthesis synthesis_clearbox=1 */;
 	output   busy;
 	input   clock;
 	input   ctl_nupdt;
+	input   [23:0]  data_in;
 	output   [28:0]  data_out;
 	input   [2:0]  param;
 	input   read_param;
@@ -49,15 +52,18 @@ module  altera_remote_update_core
 	input   reconfig;
 	input   reset;
 	input   reset_timer;
+	input   write_param;
 `ifndef ALTERA_RESERVED_QIS
 // synopsys translate_off
 `endif
 	tri0   ctl_nupdt;
+	tri0   [23:0]  data_in;
 	tri0   [2:0]  param;
 	tri0   read_param;
 	tri0   [1:0]  read_source;
 	tri0   reconfig;
 	tri0   reset_timer;
+	tri0   write_param;
 `ifndef ALTERA_RESERVED_QIS
 // synopsys translate_on
 `endif
@@ -106,7 +112,6 @@ module  altera_remote_update_core
 	wire  [5:0]  bit_counter_param_start;
 	wire  bit_counter_param_start_match;
 	wire  [6:0]  combine_port;
-	wire [23:0]  data_in;
 	wire  global_gnd;
 	wire  global_vcc;
 	wire  idle;
@@ -156,7 +161,6 @@ module  altera_remote_update_core
 	wire  write_init;
 	wire  write_init_counter;
 	wire  write_load;
-	wire write_param;
 	wire  write_post_data;
 	wire  write_pre_data;
 	wire  write_source_update;
@@ -749,7 +753,6 @@ module  altera_remote_update_core
 		bit_counter_param_start_match = ((((((~ w53w[0]) & (~ w53w[1])) & (~ w53w[2])) & (~ w53w[3])) & (~ w53w[4])) & (~ w53w[5])),
 		busy = (~ idle),
 		combine_port = {read_param, write_param, read_source, param},
-		data_in = {24{1'b0}},
 		data_out = {((read_address & dffe7a[26]) | ((~ read_address) & dffe7a[28])), ((read_address & dffe7a[25]) | ((~ read_address) & dffe7a[27])), ((read_address & dffe7a[24]) | ((~ read_address) & dffe7a[26])), ((read_address & dffe7a[23]) | ((~ read_address) & dffe7a[25])), ((read_address & dffe7a[22]) | ((~ read_address) & dffe7a[24])), ((read_address & dffe7a[21]) | ((~ read_address) & dffe7a[23])), ((read_address & dffe7a[20]) | ((~ read_address) & dffe7a[22])), ((read_address & dffe7a[19]) | ((~ read_address) & dffe7a[21])), ((read_address & dffe7a[18]) | ((~ read_address) & dffe7a[20])), ((read_address & dffe7a[17]) | ((~ read_address) & dffe7a[19])), ((read_address & dffe7a[16]) | ((~ read_address) & dffe7a[18])), ((read_address & dffe7a[15]) | ((~ read_address) & dffe7a[17])), ((read_address & dffe7a[14]) | ((~ read_address) & dffe7a[16])), ((read_address & dffe7a[13]) | ((~ read_address) & dffe7a[15])), ((read_address & dffe7a[12]) | ((~ read_address) & dffe7a[14])), ((read_address & dffe7a[11]) | ((~ read_address) & dffe7a[13])), ((read_address & dffe7a[10]) | ((~ read_address) & dffe7a[12])), ((read_address & dffe7a[9]) | ((~ read_address) & dffe7a[11])), ((read_address & dffe7a[8]) | ((~ read_address) & dffe7a[10])), ((read_address & dffe7a[7]) | ((~ read_address) & dffe7a[9])), ((read_address & dffe7a[6]) | ((~ read_address) & dffe7a[8])), ((read_address & dffe7a[5]) | ((~ read_address) & dffe7a[7])), ((read_address & dffe7a[4]) | ((~ read_address) & dffe7a[6])), ((read_address & dffe7a[3]) | ((~ read_address) & dffe7a[5])), ((read_address & dffe7a[2]) | ((~ read_address) & dffe7a[4])), ((read_address & dffe7a[1]) | ((~ read_address) & dffe7a[3])), ((read_address & dffe7a[0]) | ((~ read_address) & dffe7a[2])), ((~ read_address) & dffe7a[1]), ((~ read_address) & dffe7a[0])},
 		global_gnd = 1'b0,
 		global_vcc = 1'b1,
@@ -802,7 +805,6 @@ module  altera_remote_update_core
 		write_init = write_init_state,
 		write_init_counter = write_init_counter_state,
 		write_load = write_load_state,
-		write_param = 1'b0,
 		write_post_data = write_post_data_state,
 		write_pre_data = write_pre_data_state,
 		write_source_update = write_source_update_state,

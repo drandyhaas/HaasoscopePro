@@ -106,6 +106,13 @@
  <interface name="status_out" internal="asmi_parallel_0.status_out" />
  <interface name="wren" internal="asmi_parallel_0.wren" />
  <interface
+   name="sector_erase"
+   internal="asmi_parallel_0.sector_erase"
+   type="conduit"
+   dir="end">
+  <port name="sector_erase" internal="sector_erase" />
+ </interface>
+ <interface
    name="write"
    internal="asmi_parallel_0.write"
    type="conduit"
@@ -137,7 +144,7 @@
   <parameter name="gui_read_rdid" value="false" />
   <parameter name="gui_read_sid" value="false" />
   <parameter name="gui_read_status" value="false" />
-  <parameter name="gui_sector_erase" value="false" />
+  <parameter name="gui_sector_erase" value="true" />
   <parameter name="gui_sector_protect" value="false" />
   <parameter name="gui_single_write" value="true" />
   <parameter name="gui_use_asmiblock" value="false" />

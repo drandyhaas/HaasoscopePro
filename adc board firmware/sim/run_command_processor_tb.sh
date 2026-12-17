@@ -9,7 +9,7 @@ vvp -n bus_sync_tb.vvp | grep -v "finish called" | tee command_processor_tb.log
 grep -q "^PASS" command_processor_tb.log || { echo "the synchronizer test failed"; exit 1; }
 python make_sim_copy.py ../command_processor.v command_processor_sim.v || exit 1
 rm -f command_processor_tb.vvp
-iverilog -g2012 -o command_processor_tb.vvp command_processor_tb.v command_processor_sim.v ../bus_sync.v ../pwm_generator.v 2>&1 |
+iverilog -g2012 -o command_processor_tb.vvp command_processor_tb.v ru_model.v command_processor_sim.v ../bus_sync.v ../pwm_generator.v 2>&1 |
   grep -iv "timescale\|inherit"
 [ -f command_processor_tb.vvp ] || { echo "compile failed"; exit 1; }
 vvp -n command_processor_tb.vvp "$@" | tee -a command_processor_tb.log

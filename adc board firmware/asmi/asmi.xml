@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <deploy
- date="2025.04.04.14:36:17"
- outputDirectory="/home/ahaas/Downloads/HaasoscopePro/adc board firmware/asmi/">
+ date="2026.12.17.04:42:02"
+ outputDirectory="C:/Users/ahaas/AppData/Local/Temp/claude/s/870791758176/scratchpad/dualboot/adc board firmware/asmi/">
  <perimeter>
   <parameter
      name="AUTO_GENERATION_ID"
@@ -120,6 +120,11 @@
    <property name="synchronousEdges" value="DEASSERT" />
    <port name="reset" direction="input" role="reset" width="1" />
   </interface>
+  <interface name="sector_erase" kind="conduit" start="0">
+   <property name="associatedClock" value="" />
+   <property name="associatedReset" value="" />
+   <port name="sector_erase" direction="input" role="sector_erase" width="1" />
+  </interface>
   <interface name="write" kind="conduit" start="0">
    <property name="associatedClock" value="" />
    <property name="associatedReset" value="" />
@@ -128,14 +133,14 @@
  </perimeter>
  <entity
    path=""
-   parameterizationKey="asmi:1.0:AUTO_CLKIN_CLOCK_DOMAIN=-1,AUTO_CLKIN_CLOCK_RATE=-1,AUTO_CLKIN_RESET_DOMAIN=-1,AUTO_DEVICE=EP4CE30F23C6,AUTO_DEVICE_FAMILY=Cyclone IV E,AUTO_DEVICE_SPEEDGRADE=6,AUTO_GENERATION_ID=1743791777,AUTO_UNIQUE_ID=(altera_asmi_parallel:24.1:CBX_AUTO_BLACKBOX=ALL,DATA_WIDTH=STANDARD,DEVICE_FAMILY=Cyclone IV E,ENABLE_SIM=false,EPCS_TYPE=EPCS16,FLASH_RSTPIN=FALSE,INTENDED_DEVICE_FAMILY=Cyclone IV E,PAGE_SIZE=1,PORT_BULK_ERASE=PORT_USED,PORT_DIE_ERASE=PORT_UNUSED,PORT_EN4B_ADDR=PORT_UNUSED,PORT_EX4B_ADDR=PORT_UNUSED,PORT_FAST_READ=PORT_UNUSED,PORT_ILLEGAL_ERASE=PORT_USED,PORT_ILLEGAL_WRITE=PORT_USED,PORT_RDID_OUT=PORT_UNUSED,PORT_READ_ADDRESS=PORT_UNUSED,PORT_READ_DUMMYCLK=PORT_UNUSED,PORT_READ_RDID=PORT_UNUSED,PORT_READ_SID=PORT_UNUSED,PORT_READ_STATUS=PORT_UNUSED,PORT_SECTOR_ERASE=PORT_UNUSED,PORT_SECTOR_PROTECT=PORT_UNUSED,PORT_SHIFT_BYTES=PORT_UNUSED,PORT_WREN=PORT_UNUSED,PORT_WRITE=PORT_USED,USE_ASMIBLOCK=ON,USE_EAB=ON,WRITE_DUMMY_CLK=0,gui_bulk_erase=true,gui_die_erase=false,gui_ex4b_addr=false,gui_fast_read=false,gui_page_write=false,gui_read_address=false,gui_read_dummyclk=false,gui_read_rdid=false,gui_read_sid=false,gui_read_status=false,gui_sector_erase=false,gui_sector_protect=false,gui_single_write=true,gui_use_asmiblock=false,gui_use_eab=false,gui_wren=false,gui_write=true)"
+   parameterizationKey="asmi:1.0:AUTO_CLKIN_CLOCK_DOMAIN=-1,AUTO_CLKIN_CLOCK_RATE=-1,AUTO_CLKIN_RESET_DOMAIN=-1,AUTO_DEVICE=EP4CE30F23C6,AUTO_DEVICE_FAMILY=Cyclone IV E,AUTO_DEVICE_SPEEDGRADE=6,AUTO_GENERATION_ID=1797500520,AUTO_UNIQUE_ID=(altera_asmi_parallel:23.1:CBX_AUTO_BLACKBOX=ALL,DATA_WIDTH=STANDARD,DEVICE_FAMILY=Cyclone IV E,ENABLE_SIM=false,EPCS_TYPE=EPCS16,FLASH_RSTPIN=FALSE,INTENDED_DEVICE_FAMILY=Cyclone IV E,PAGE_SIZE=1,PORT_BULK_ERASE=PORT_USED,PORT_DIE_ERASE=PORT_UNUSED,PORT_EN4B_ADDR=PORT_UNUSED,PORT_EX4B_ADDR=PORT_UNUSED,PORT_FAST_READ=PORT_UNUSED,PORT_ILLEGAL_ERASE=PORT_USED,PORT_ILLEGAL_WRITE=PORT_USED,PORT_RDID_OUT=PORT_UNUSED,PORT_READ_ADDRESS=PORT_UNUSED,PORT_READ_DUMMYCLK=PORT_UNUSED,PORT_READ_RDID=PORT_UNUSED,PORT_READ_SID=PORT_UNUSED,PORT_READ_STATUS=PORT_UNUSED,PORT_SECTOR_ERASE=PORT_USED,PORT_SECTOR_PROTECT=PORT_UNUSED,PORT_SHIFT_BYTES=PORT_UNUSED,PORT_WREN=PORT_UNUSED,PORT_WRITE=PORT_USED,USE_ASMIBLOCK=ON,USE_EAB=ON,WRITE_DUMMY_CLK=0,gui_bulk_erase=true,gui_die_erase=false,gui_ex4b_addr=false,gui_fast_read=false,gui_page_write=false,gui_read_address=false,gui_read_dummyclk=false,gui_read_rdid=false,gui_read_sid=false,gui_read_status=false,gui_sector_erase=true,gui_sector_protect=false,gui_single_write=true,gui_use_asmiblock=false,gui_use_eab=false,gui_wren=false,gui_write=true)"
    instancePathKey="asmi"
    kind="asmi"
    version="1.0"
    name="asmi">
   <parameter name="AUTO_CLKIN_CLOCK_DOMAIN" value="-1" />
   <parameter name="AUTO_CLKIN_RESET_DOMAIN" value="-1" />
-  <parameter name="AUTO_GENERATION_ID" value="1743791777" />
+  <parameter name="AUTO_GENERATION_ID" value="1797500520" />
   <parameter name="AUTO_DEVICE" value="EP4CE30F23C6" />
   <parameter name="AUTO_DEVICE_FAMILY" value="Cyclone IV E" />
   <parameter name="AUTO_CLKIN_CLOCK_RATE" value="-1" />
@@ -143,22 +148,22 @@
   <parameter name="AUTO_DEVICE_SPEEDGRADE" value="6" />
   <generatedFiles>
    <file
-       path="/home/ahaas/Downloads/HaasoscopePro/adc board firmware/asmi/synthesis/asmi.v"
+       path="C:/Users/ahaas/AppData/Local/Temp/claude/s/870791758176/scratchpad/dualboot/adc board firmware/asmi/synthesis/asmi.v"
        type="VERILOG" />
   </generatedFiles>
   <childGeneratedFiles>
    <file
-       path="/home/ahaas/Downloads/HaasoscopePro/adc board firmware/asmi/synthesis/submodules/asmi_asmi_parallel_0.v"
+       path="C:/Users/ahaas/AppData/Local/Temp/claude/s/870791758176/scratchpad/dualboot/adc board firmware/asmi/synthesis/submodules/asmi_asmi_parallel_0.v"
        type="VERILOG"
        attributes="" />
   </childGeneratedFiles>
   <sourceFiles>
    <file
-       path="/home/ahaas/Downloads/HaasoscopePro/adc board firmware/asmi.qsys" />
+       path="C:/Users/ahaas/AppData/Local/Temp/claude/s/870791758176/scratchpad/dualboot/adc board firmware/asmi.qsys" />
   </sourceFiles>
   <childSourceFiles>
    <file
-       path="/home/ahaas/intelFPGA_lite/24.1std/ip/altera/altera_asmi_parallel/altera_asmi_parallel_hw.tcl" />
+       path="G:/intelfpga_lite/23.1std/ip/altera/altera_asmi_parallel/altera_asmi_parallel_hw.tcl" />
   </childSourceFiles>
   <messages>
    <message level="Debug" culprit="asmi">queue size: 0 starting:asmi "asmi"</message>
@@ -182,10 +187,10 @@
  </entity>
  <entity
    path="submodules/"
-   parameterizationKey="altera_asmi_parallel:24.1:CBX_AUTO_BLACKBOX=ALL,DATA_WIDTH=STANDARD,DEVICE_FAMILY=Cyclone IV E,ENABLE_SIM=false,EPCS_TYPE=EPCS16,FLASH_RSTPIN=FALSE,INTENDED_DEVICE_FAMILY=Cyclone IV E,PAGE_SIZE=1,PORT_BULK_ERASE=PORT_USED,PORT_DIE_ERASE=PORT_UNUSED,PORT_EN4B_ADDR=PORT_UNUSED,PORT_EX4B_ADDR=PORT_UNUSED,PORT_FAST_READ=PORT_UNUSED,PORT_ILLEGAL_ERASE=PORT_USED,PORT_ILLEGAL_WRITE=PORT_USED,PORT_RDID_OUT=PORT_UNUSED,PORT_READ_ADDRESS=PORT_UNUSED,PORT_READ_DUMMYCLK=PORT_UNUSED,PORT_READ_RDID=PORT_UNUSED,PORT_READ_SID=PORT_UNUSED,PORT_READ_STATUS=PORT_UNUSED,PORT_SECTOR_ERASE=PORT_UNUSED,PORT_SECTOR_PROTECT=PORT_UNUSED,PORT_SHIFT_BYTES=PORT_UNUSED,PORT_WREN=PORT_UNUSED,PORT_WRITE=PORT_USED,USE_ASMIBLOCK=ON,USE_EAB=ON,WRITE_DUMMY_CLK=0,gui_bulk_erase=true,gui_die_erase=false,gui_ex4b_addr=false,gui_fast_read=false,gui_page_write=false,gui_read_address=false,gui_read_dummyclk=false,gui_read_rdid=false,gui_read_sid=false,gui_read_status=false,gui_sector_erase=false,gui_sector_protect=false,gui_single_write=true,gui_use_asmiblock=false,gui_use_eab=false,gui_wren=false,gui_write=true"
+   parameterizationKey="altera_asmi_parallel:23.1:CBX_AUTO_BLACKBOX=ALL,DATA_WIDTH=STANDARD,DEVICE_FAMILY=Cyclone IV E,ENABLE_SIM=false,EPCS_TYPE=EPCS16,FLASH_RSTPIN=FALSE,INTENDED_DEVICE_FAMILY=Cyclone IV E,PAGE_SIZE=1,PORT_BULK_ERASE=PORT_USED,PORT_DIE_ERASE=PORT_UNUSED,PORT_EN4B_ADDR=PORT_UNUSED,PORT_EX4B_ADDR=PORT_UNUSED,PORT_FAST_READ=PORT_UNUSED,PORT_ILLEGAL_ERASE=PORT_USED,PORT_ILLEGAL_WRITE=PORT_USED,PORT_RDID_OUT=PORT_UNUSED,PORT_READ_ADDRESS=PORT_UNUSED,PORT_READ_DUMMYCLK=PORT_UNUSED,PORT_READ_RDID=PORT_UNUSED,PORT_READ_SID=PORT_UNUSED,PORT_READ_STATUS=PORT_UNUSED,PORT_SECTOR_ERASE=PORT_USED,PORT_SECTOR_PROTECT=PORT_UNUSED,PORT_SHIFT_BYTES=PORT_UNUSED,PORT_WREN=PORT_UNUSED,PORT_WRITE=PORT_USED,USE_ASMIBLOCK=ON,USE_EAB=ON,WRITE_DUMMY_CLK=0,gui_bulk_erase=true,gui_die_erase=false,gui_ex4b_addr=false,gui_fast_read=false,gui_page_write=false,gui_read_address=false,gui_read_dummyclk=false,gui_read_rdid=false,gui_read_sid=false,gui_read_status=false,gui_sector_erase=true,gui_sector_protect=false,gui_single_write=true,gui_use_asmiblock=false,gui_use_eab=false,gui_wren=false,gui_write=true"
    instancePathKey="asmi:.:asmi_parallel_0"
    kind="altera_asmi_parallel"
-   version="24.1"
+   version="23.1"
    name="asmi_asmi_parallel_0">
   <parameter name="PORT_EN4B_ADDR" value="PORT_UNUSED" />
   <parameter name="USE_EAB" value="ON" />
@@ -199,10 +204,10 @@
   <parameter name="gui_sector_protect" value="false" />
   <parameter name="PORT_WRITE" value="PORT_USED" />
   <parameter name="gui_fast_read" value="false" />
-  <parameter name="PORT_SECTOR_ERASE" value="PORT_UNUSED" />
+  <parameter name="PORT_SECTOR_ERASE" value="PORT_USED" />
   <parameter name="DATA_WIDTH" value="STANDARD" />
   <parameter name="gui_read_address" value="false" />
-  <parameter name="gui_sector_erase" value="false" />
+  <parameter name="gui_sector_erase" value="true" />
   <parameter name="gui_use_asmiblock" value="false" />
   <parameter name="PORT_DIE_ERASE" value="PORT_UNUSED" />
   <parameter name="PORT_WREN" value="PORT_UNUSED" />
@@ -235,14 +240,14 @@
   <parameter name="USE_ASMIBLOCK" value="ON" />
   <generatedFiles>
    <file
-       path="/home/ahaas/Downloads/HaasoscopePro/adc board firmware/asmi/synthesis/submodules/asmi_asmi_parallel_0.v"
+       path="C:/Users/ahaas/AppData/Local/Temp/claude/s/870791758176/scratchpad/dualboot/adc board firmware/asmi/synthesis/submodules/asmi_asmi_parallel_0.v"
        type="VERILOG"
        attributes="" />
   </generatedFiles>
   <childGeneratedFiles/>
   <sourceFiles>
    <file
-       path="/home/ahaas/intelFPGA_lite/24.1std/ip/altera/altera_asmi_parallel/altera_asmi_parallel_hw.tcl" />
+       path="G:/intelfpga_lite/23.1std/ip/altera/altera_asmi_parallel/altera_asmi_parallel_hw.tcl" />
   </sourceFiles>
   <childSourceFiles/>
   <instantiator instantiator="asmi" as="asmi_parallel_0" />

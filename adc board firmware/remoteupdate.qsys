@@ -89,6 +89,20 @@
    dir="end">
   <port name="reset_timer" internal="reset_timer" />
  </interface>
+ <interface
+   name="write_param"
+   internal="remote_update_0.write_param"
+   type="conduit"
+   dir="end">
+  <port name="write_param" internal="write_param" />
+ </interface>
+ <interface
+   name="data_in"
+   internal="remote_update_0.data_in"
+   type="conduit"
+   dir="end">
+  <port name="data_in" internal="data_in" />
+ </interface>
  <module
    name="remote_update_0"
    kind="altera_remote_update"
@@ -102,7 +116,7 @@
   <parameter name="GUI_config_device" value="EPCS16" />
   <parameter name="check_app_pof" value="false" />
   <parameter name="check_avalon_interface" value="false" />
-  <parameter name="m_support_write_config_check" value="false" />
+  <parameter name="m_support_write_config_check" value="true" />
   <parameter name="operation_mode" value="REMOTE" />
  </module>
  <interconnectRequirement for="$system" name="qsys_mm.clockCrossingAdapter" value="HANDSHAKE" />
