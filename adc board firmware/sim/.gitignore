@@ -17,3 +17,5 @@ bus_sync_tb.vvp
 downsampler_ref.v
 downsampler_equiv_tb.vvp
 downsampler_equiv_tb.log
+readout_window_plan.txt
+readout_window_tb.vvp

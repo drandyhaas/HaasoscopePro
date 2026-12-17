@@ -559,12 +559,17 @@ def _apply_setup(main_window, setup):
     if 'dointerleaved' in setup:
         s.dointerleaved = setup['dointerleaved']
 
+    # (before the boards are reconfigured, which writes their TAD)
+    if 'tad' in setup:
+        s.tad = setup['tad']
+
     # Apply board modes to hardware by reconfiguring each board
     for board_idx in range(s.num_board):
         from board import setupboard
         usb = main_window.controller.usbs[board_idx]
         # Reconfigure the board with the loaded two-channel mode setting
-        if not setupboard(usb, s.dopattern, s.dotwochannel[board_idx], s.dooverrange, s.basevoltage == 200):
+        if not setupboard(usb, s.dopattern, s.dotwochannel[board_idx], s.dooverrange, s.basevoltage == 200,
+                          s.tad[board_idx]):
             print(f"Warning: Failed to reconfigure board {board_idx} with loaded settings")
 
         # Set oversampling if needed
@@ -677,9 +682,7 @@ def _apply_setup(main_window, setup):
 
     # Board mode settings were already loaded and applied at the beginning of this function
 
-    # TAD settings
-    if 'tad' in setup:
-        s.tad = setup['tad']
+    # TAD settings (the TAD was loaded and sent above, with the board modes)
     if 'toff' in setup:
         # (a single value in old setup files: _fit_setup_to_scope() made it per-board, like the other such settings)
         s.toff = setup['toff']

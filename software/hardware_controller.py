@@ -8,7 +8,7 @@ from pyqtgraph.Qt import QtCore
 from utils import find_longest_zero_stretch, oldbytes, get_pwd
 from usbs import version
 from spi import spicommand, set_spi_mode
-from data_processor import lvds_coarse_words
+from data_processor import lvds_coarse_words, readout_lengths, readout_fits
 import lvds_sync
 
 class HardwareControllerSignals(QtCore.QObject):
@@ -40,6 +40,11 @@ class HardwareController:
         self.drawing_before_sweep = True  # whether drawing was on before the sweeps (restored when all are done)
         self.board_temps = [None] * self.num_board  # latest temperature read by update_fan
         self.cal_temps = [None] * self.num_board  # temperature at the last calibration
+        self.cal_tads = [None] * self.num_board  # TAD setting at the last calibration
+        # Re-center the LVDS phase when a board's TAD has changed this much: TAD delays the ADC's LVDS outputs with its
+        # sampling (ADC12DL2500 datasheet, 6.3.4.1), 1.13 ps per unit, up to 255 units, against the 104 ps phase steps.
+        # 30 units (34 ps) is about what 3 C of temperature moves the eye by (one step per 10-13 C).
+        self.recenter_tad_step = 30
         self.recenter_temp_step = 3.0  # re-center the LVDS phase when the temperature has changed this much (C)
         self.lvds_measured_boards = []  # boards whose trigger delay the current LVDS delay calibration has measured
         self.lvds_readings = []  # the current board's accepted phase detector readings in the LVDS delay calibration
@@ -85,7 +90,8 @@ class HardwareController:
         adf_ok = self.adfreset(board_idx)
         if not adf_ok:
             if not self.state.using_usb3: return False
-        board_ok = setupboard(usb, self.state.dopattern, self.state.dotwochannel[board_idx], self.state.dooverrange, self.state.basevoltage == 200)
+        board_ok = setupboard(usb, self.state.dopattern, self.state.dotwochannel[board_idx], self.state.dooverrange,
+                              self.state.basevoltage == 200, self.state.tad[board_idx])
         if not board_ok:
             if not self.state.using_usb3: return False
         for c in range(self.state.num_chan_per_board):
@@ -297,10 +303,17 @@ class HardwareController:
         """
         Re-centers the LVDS capture phase of any board whose temperature changed by recenter_temp_step or more since
         its last calibration, since the eye moves with temperature. Uses the temperatures update_fan last read.
+        Also of any board whose TAD changed by recenter_tad_step or more (by the TAD box or an autocalibration), since
+        TAD moves the ADC's LVDS outputs too.
         """
         s = self.state
         if s.paused or any(x > -10 for x in s.plljustreset) or s.lvds_calibration_active: return
         for board in range(self.num_board):
+            tad_cal = self.cal_tads[board]
+            if tad_cal is not None and abs(s.tad[board] - tad_cal) >= self.recenter_tad_step:
+                print(f"Board {board}: TAD {tad_cal} -> {s.tad[board]} since its LVDS calibration, re-centering")
+                self.start_phase_sweep(board)
+                continue
             t, t_cal = self.board_temps[board], self.cal_temps[board]
             if t is None: continue
             if t_cal is None:  # calibrated before the first temperature reading: start from here
@@ -385,6 +398,7 @@ class HardwareController:
             # Mark this board as finished
             s.plljustreset[board] = -10
             self.cal_temps[board] = self.board_temps[board]  # re-center when the temperature has moved away from this
+            self.cal_tads[board] = s.tad[board]  # or the TAD
             #print(f"PLL calibration for board {board} is complete.")
 
             # When all boards are done, check that they are all running off the clock from the board before
@@ -449,17 +463,28 @@ class HardwareController:
         """The board that triggers the others (the first that isn't externally triggered over LVDS), or None."""
         return next((b for b in range(self.num_board) if not self.state.doexttrig[b]), None)
 
-    def send_trigger_info(self, board_idx):
+    def trigger_tot_and_coarse(self, board_idx):
+        """The time over threshold the board's firmware steps back by from where it fires, and the coarse words it reads
+        out earlier by (see readout_lengths)."""
         state = self.state
-        triggerpos = state.triggerpos + state.triggershift
         tot = state.triggertimethresh[board_idx]
+        coarse = 0
         if state.doexttrig[board_idx]:
             # (whole words of 40 samples at the full rate in either channel mode; the software makes up the rest)
-            triggerpos += lvds_coarse_words(state, board_idx)
+            coarse = lvds_coarse_words(state, board_idx)
             # An externally triggered board takes its trigger to have happened the time over threshold before it got
             # it, as the board that triggered does: so it needs that board's time over threshold
             source = self.trigger_source()
             if source is not None: tot = state.triggertimethresh[source]
+        return tot, coarse
+
+    def send_trigger_info(self, board_idx):
+        state = self.state
+        tot, coarse = self.trigger_tot_and_coarse(board_idx)
+        triggerpos, prelengthtotake, _ = readout_lengths(state, tot, coarse)
+        if not readout_fits(triggerpos, tot):
+            print(f"Board {board_idx}: the time over threshold ({tot}) is too long for this trigger position at this "
+                  f"depth: the board's memory can't hold it all, so the start of each event is overwritten")
 
         delta2 = state.triggerdelta2[board_idx]
         if state.triggerdelta[board_idx] + delta2 >=128: delta2=128 # disable runt trigger if the runt threshold would be too high
@@ -468,7 +493,6 @@ class HardwareController:
                                          tot, state.triggerchan[board_idx],
                                          delta2]))
         self.usbs[board_idx].recv(4)
-        prelengthtotake = state.triggerpos + 5
         self.usbs[board_idx].send(bytes([2, 7] + inttobytes(prelengthtotake) + [0, 0]))
         self.usbs[board_idx].recv(4)
 
@@ -660,8 +684,8 @@ class HardwareController:
             # catch the trigger from the board before (bit 3) or after (bit 2) on the falling edge of the clock
             channeltype += 8 * state.lvds_falling[board_idx][0] + 4 * state.lvds_falling[board_idx][1]
 
-        self.usbs[board_idx].send(bytes([1, tt, channeltype, 99] +
-                                       inttobytes(state.expect_samples + state.expect_samples_extra - state.triggerpos + 1)))
+        postlength = readout_lengths(state, *self.trigger_tot_and_coarse(board_idx))[2]
+        self.usbs[board_idx].send(bytes([1, tt, channeltype, 99] + inttobytes(postlength)))
         triggercounter = self.usbs[board_idx].recv(4)
         # The reply is {sample_triggered (0-19), acqstate}, so bytes 2 and 3 are 0 and byte 0 is a triggerer state.
         # Anything else means the command/reply stream is out of step (e.g. part of a command got lost), which
