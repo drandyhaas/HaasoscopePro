@@ -266,7 +266,8 @@ def calibrate(sc, delays, falling, rng, tag):
 
 def edge_positions(sc, items, lvdstrigdelay):
     """Where each event's edge crosses the trigger threshold in each board's trace as the software draws it (in
-    samples), with the given LVDS delays (as the firmware had them too, see plan_data), through its DataProcessor."""
+    samples), with the given LVDS delays (as the firmware had them too, see plan_data), through its DataProcessor: its
+    place in the trace, and the part of a sample a board's time axis is moved by (place_fraction)."""
     from scope_state import ScopeState
     from data_processor import DataProcessor
     B, n = sc["B"], sc["nboards"]
@@ -306,7 +307,8 @@ def edge_positions(sc, items, lvdstrigdelay):
             ks = [k for k in range(1, len(y)) if y[k - 1] <= thresh < y[k]]
             if not ks: pos[b] = None; continue
             k = ks[-1]
-            pos[b] = (k - 1 + (thresh - y[k - 1]) / (y[k] - y[k - 1])) * m  # (in samples at the full rate)
+            pos[b] = (k - 1 + (thresh - y[k - 1]) / (y[k] - y[k - 1])
+                      + dp.place_fraction.get(b, 0.0)) * m  # (in samples at the full rate)
         results.append(pos)
     return results
 
