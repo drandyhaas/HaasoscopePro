@@ -399,6 +399,9 @@ def run_scenario(idx, sc, delays, quiet=False):
 
 def run(software, names, workers=6, fitonly=False):
     sys.path.insert(0, os.path.abspath(software))
+    import lvds_sync
+    # (the simulated boards are the model the constants are fit to: they have none of what the real boards add)
+    lvds_sync.HOP_BOARD_NS = {True: 0.0, False: 0.0}
     from concurrent.futures import ThreadPoolExecutor
     delays = json.load(open(DELAYS_FILE))
     scs = [(i, sc) for i, sc in enumerate(SCENARIOS if not fitonly else FIT_SCENARIOS)

@@ -57,6 +57,13 @@ PLL_STEP_NS = 1 / 1.2 / 8  # a phase step of pllmain (an eighth of a period of i
 # timing models, which differ from them by up to 0.16 ns), per direction of the hop: forward is from a board to the
 # next one (lvdsout_trig to lvdsin_trig), backward from a board to the one before.
 HOP_CONSTANT_NS = {True: 8.81, False: 8.78}
+# And what the real boards add to them, per direction, as measured on three boards (two v1.10 and a v1.24, 30 cm
+# cables): the offsets of their traces of one signal, over six arrangements of the boards, their signal cables and the
+# trigger board, fit with a hop's error per direction, the trigger board's, each board's own and each cable's, to 0.08
+# ns. Something the simulation leaves out makes a backward hop's path about 0.5 ns slower against a forward hop's (the
+# round trip is shared out evenly between them): forward hops came out 0.28 ns too long, backward ones 0.21 ns too
+# short, give or take about 0.1 ns.
+HOP_BOARD_NS = {True: -0.28, False: 0.21}
 # What the boards' data take as the time of the trigger differs between the board that triggers and the others, by
 # this (in ns, two and a half clocks): added once to each other board's delay
 TRIGGER_BOARD_OFFSET_NS = -31.25
@@ -119,7 +126,7 @@ def hop_delay(round_trip_ticks, catch_ticks, forward, steps_near=0, steps_far=0)
     when they were measured, which this takes out: as if neither board had any (phase_delay puts them back).
     """
     ns = (round_trip_ticks * PD_TICK_NS / 2 + catch_ticks * PD_TICK_NS / 2 + HOP_CONSTANT_NS[forward]
-          + (steps_near - steps_far) * PLL_STEP_NS)
+          + HOP_BOARD_NS[forward] + (steps_near - steps_far) * PLL_STEP_NS)
     return ns / UNIT_NS
 
 
