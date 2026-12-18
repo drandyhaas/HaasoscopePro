@@ -33,7 +33,10 @@ the opposite way for every step of a board's c1 (command 6 with counter select 0
 `state.clock_compensation`). Then only the board's own c1 moves, and every board's ADC samples stay put. `do_phase`
 also steps c3 (400 MHz, the phase detectors' clock, see below) with c1, so that the phase detectors catch the triggers
 the board sends at the same edge of c3 however far its c1 has been stepped. The oversampling calibration and the
-manual phase buttons go through `do_phase` as well.
+manual phase buttons go through `do_phase` as well. A step of c1 within the eye doesn't move the samples the board
+stores at an edge of c1 either (they are the bits c0 caught before it); a whole bit (12 steps) does, by 4 samples, and
+so does where the eye comes up after a PLL reset, in one of two half bits, and a step of c2 (the ADC's clock). The
+LVDS trigger delays follow those (`lvds_sync.data_steps`).
 
 **PLL reset.** `pllreset(board)` resets the board's PLLs, and those of all boards after it, since they lose their clock
 while it resets: in chain order, each switched back to the clock of the board before as soon as that has its clock

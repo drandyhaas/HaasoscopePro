@@ -39,6 +39,11 @@ class HardwareController:
         self.adc_pattern_on = [False] * self.num_board  # ADC sending its test pattern instead of samples
         self.phasenbad_data = [[0] * 12 for _ in range(self.num_board)]  # data words with bit errors, per sweep step
         self.sweep_after_reset = [True] * self.num_board  # the current sweep follows a PLL reset
+        # Where each board's stored samples are, in phase steps (lvds_sync.data_steps): data_steps (and c2's steps) where
+        # the end of the last sweep found the eye with c1 less c2 at eye_centre (the eye's half bit after a PLL reset,
+        # then moved by whole bits)
+        self.data_steps = [0] * self.num_board
+        self.eye_centre = [0] * self.num_board
         self.sweep_skip_event = [False] * self.num_board  # don't use the next event for the sweep
         self.drawing_before_sweep = True  # whether drawing was on before the sweeps (restored when all are done)
         self.board_temps = [None] * self.num_board  # latest temperature read by update_fan
@@ -216,6 +221,7 @@ class HardwareController:
             print(f"Pll reset sent to board {board}")
             s.phasecs[board] = [[0] * 5 for _ in range(4)]
             s.clock_compensation[board] = 0
+            self.data_steps[board] = self.eye_centre[board] = 0  # (set again where the sweep after it finds the eye)
             self.pd_clock_moves.pop(board, None)  # (its c3 is back with c1)
             if chain and board > 0 and not isinstance(usb, UsbSocketAdapter):
                 time.sleep(0.01)  # (it locks within a ms)
@@ -401,6 +407,17 @@ class HardwareController:
             for i in range(abs(n_steps)):
                 self.do_phase(board, plloutnum, n_steps > 0, pllnum=0, quiet=True)
                 self.do_phase(board, plloutnum2, n_steps > 0, pllnum=0, quiet=True)
+            # Where the board's samples are (see lvds_sync): after a PLL reset, those of the half bit the eye is in;
+            # re-centering follows the eye, which leaves them where they were, unless c1 was stepped whole bits since
+            eye = s.phasecs[board][0][1] - s.phasecs[board][0][2]  # (c2 moves the ADC's clock, and the eye with it)
+            if self.sweep_after_reset[board]:
+                self.data_steps[board], unsure = lvds_sync.reset_data_steps(eye)
+                if unsure:
+                    print(f"Board {board}: LVDS eye found at step {eye}, away from where it's been seen after a PLL "
+                          f"reset: its data may be 2 samples off the other boards'")
+            else:
+                self.data_steps[board] = lvds_sync.data_steps(self.data_steps[board], self.eye_centre[board], eye)
+            self.eye_centre[board] = eye
             self.set_adc_test_pattern(board, False)  # back to real data for the rest
             s.plljustreset[board] -= 1
 
@@ -800,8 +817,9 @@ class HardwareController:
         the opposite step on all of the next board's clocks, so that only this board's clock moves.
         c1 also starts the phase detectors' measurements, which run on c3 (400 MHz): step c3 with it, so that they
         always catch the start at the same edge of c3 (see phase_detector.v).
-        A step of c1 moves the samples the board stores at the clock edge that catches a trigger, so its LVDS trigger
-        delay follows it (see lvds_sync), or all the other boards' if it's the trigger board.
+        A whole bit of steps of c1 (12), or a step of c2 (the ADC's clock), moves the samples the board stores at the
+        clock edge that catches a trigger, so its LVDS trigger delay follows it (see lvds_sync.data_steps), or all the
+        other boards' if it's the trigger board.
         """
         outs = [plloutnum, 3] if pllnum == 0 and plloutnum == 1 else [plloutnum]
         for out in outs:
@@ -812,7 +830,7 @@ class HardwareController:
         nxt = board + 1
         if pllnum == 0 and plloutnum == 1 and nxt < self.num_board and self.use_external_clock[nxt]:
             self.step_all_clocks(nxt, not updown)
-        if pllnum == 0 and plloutnum == 1 and all(x == -10 for x in self.state.plljustreset):
+        if pllnum == 0 and plloutnum in (1, 2) and all(x == -10 for x in self.state.plljustreset):
             self.refresh_lvds_delays()  # (a step by hand, or the oversampling calibration's: a sweep does it at its end)
 
     def calibrate_lvds_delays(self):
@@ -1047,7 +1065,7 @@ class HardwareController:
 
     def _lvds_delays_from_hops(self, trigger_board):
         """The LVDS trigger delays of the other boards from the hops measured, {board: delay}, for the boards whose
-        hops from trigger_board are all known, as if no board had LVDS phase steps (see _apply_lvds_delays)."""
+        hops from trigger_board are all known, as if every board's samples were at step 0 (see _apply_lvds_delays)."""
         state = self.state
         out = {}
         for board in range(self.num_board):
@@ -1070,8 +1088,8 @@ class HardwareController:
             return  # nothing new: keep any saved calibration as it was
         trigger_board = state.lvds_calibration_trigger_board
         measured = self._lvds_delays_from_hops(trigger_board)
-        # Save this calibration set for the current trigger source board, as if no board had LVDS phase steps: the
-        # boards it didn't measure (all before firmware 33) with their delays as they are, less what their steps add
+        # Save this calibration set for the current trigger source board, as if every board's samples were at step 0:
+        # the boards it didn't measure (all before firmware 33) with their delays as they are, less what that adds
         state.lvds_calibration_sets[trigger_board] = {
             board: measured[board] if board in measured
             else state.lvdstrigdelay[board] - self._phase_delay(trigger_board, board)
@@ -1081,10 +1099,15 @@ class HardwareController:
             if state.doexttrig[board]:
                 print(f"  Board {board}: LVDS trigger delay {state.lvdstrigdelay[board]:.2f} units of 2.5 ns")
 
-    def _phase_delay(self, trigger_board, board):
-        """What the boards' LVDS phase steps as they are now add to board's LVDS trigger delay (lvds_sync.phase_delay)."""
+    def board_data_steps(self, board):
+        """Where a board's stored samples are now, in phase steps (lvds_sync.data_steps)."""
         s = self.state
-        return lvds_sync.phase_delay(s.phasecs[trigger_board][0][1], s.phasecs[board][0][1])
+        return lvds_sync.data_steps(self.data_steps[board], self.eye_centre[board], s.phasecs[board][0][1],
+                                    s.phasecs[board][0][2])
+
+    def _phase_delay(self, trigger_board, board):
+        """What where the boards' samples are now adds to board's LVDS trigger delay (lvds_sync.phase_delay)."""
+        return lvds_sync.phase_delay(self.board_data_steps(trigger_board), self.board_data_steps(board))
 
     def _apply_lvds_delays(self, trigger_board):
         """Sets the LVDS trigger delays of the boards from the calibration saved for trigger_board, with the boards'
@@ -1095,8 +1118,8 @@ class HardwareController:
         self.send_ext_trigger_info()
 
     def refresh_lvds_delays(self):
-        """Has the LVDS trigger delays follow the boards' LVDS phase steps after they moved (see lvds_sync), if the
-        trigger board has a calibration."""
+        """Has the LVDS trigger delays follow where the boards' samples are after their phase steps moved (see
+        lvds_sync.data_steps), if the trigger board has a calibration."""
         trigger_board = self.trigger_source()
         if trigger_board in self.state.lvds_calibration_sets: self._apply_lvds_delays(trigger_board)
 

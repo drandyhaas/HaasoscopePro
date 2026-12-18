@@ -27,16 +27,25 @@ next board arrives at a time set by twice the cable delay; one from the board be
 but a long Ethernet cable can delay its pairs differently, by several ns).
 
 The phase steps of the LVDS calibration (HardwareController.adjustclocks) move a board's c0 and c1 together, so they
-move when it sends and catches triggers, but not when its ADC samples. (They would also move the next board's whole
-PLL, ADC included, since it runs off this c1; the software undoes that by stepping all of the next board's clocks back,
-see HardwareController.do_phase.) But they move which samples the board stores at a clock edge just as much: a word is
-the last 10 bits c0 caught before the edge of c1 (the deserializer has no word clock of its own), and the calibration
-puts c0 in the middle of the ADC's bits, wherever they are (from one start to the next they can be half a bit apart),
-so the samples a board stores at an edge of c1 are always from the same time before it: 12 steps on, it stores the
-samples of a bit (4 samples, 1.25 ns) later. So a board's event is where its clock edge that caught the trigger is,
-steps and all. A hop's delay is measured with the steps taken out (hop_delay), and a board's delay has the difference
-of its steps and the trigger board's as they are when it's used (phase_delay), so that it follows when re-centering
-moves them.
+move when it sends and catches triggers, but not when its ADC samples. (They would also move the next board's whole PLL,
+ADC included, since it runs off this c1; the software undoes that by stepping all of the next board's clocks back, see
+HardwareController.do_phase.) Nor do they move the samples the board stores at an edge of c1, as long as c0 stays in the
+same eye of the ADC's bits: a word is the last 10 bits c0 caught before the edge of c1 (the deserializer has no word
+clock of its own), so they are the same samples, at an edge a little earlier or later. (Measured on three boards: a step
+by hand moved no board's data against the others', where a delay that followed the step put it 0.1 ns off per step; so
+did re-centering by a step.) A whole bit (12 steps) on, c0 catches the next bit, and the board stores the samples of a
+bit (4 samples, 1.25 ns) later at its edges. Where the eye is depends on the ADC too: after each PLL reset it comes up
+in one of two places half a bit apart (half a bit is a period of the ADC's 1.6 GHz clock: its output comes up in one of
+two phases of it, it seems), and the samples with it, by 2 samples (reset_data_steps). Within those, the eye's centre
+moves with temperature, by a step per 10 to 13 C, and the samples don't. So the samples a board stores at an edge of c1
+are those of the half bit where the sweep after its PLL reset found the eye, moved by the steps of its c2, which move
+its ADC's clock (the ADC's ADF4350 takes its reference from c2) and so the samples and the eye, and by the whole bits c1
+has been stepped since, against c2 (re-centering follows the eye as it drifts, which is less than a bit): data_steps.
+(Over 8 starts of two boards, with the hop calibration's own reading error taken out, the offset between their data was
+0.467 +- 0.004 ns so; with the samples where the eye's centre was, it was +- 0.07 over 22 starts.) A hop's delay is
+measured with the boards' steps taken out (hop_delay: the phase detectors measure from the clock edges, which do move
+with each step), and a board's delay has the difference of its data steps and the trigger board's (phase_delay), so that
+it follows when they move.
 
 The phase detectors count on both edges of a 400 MHz clock (c3), so their measurements come in steps of 1.25 ns, and a
 hop's delay in steps of 0.625 ns: how far it is off depends on where the boards' clocks are, which changes from one
@@ -51,6 +60,11 @@ PD_TICK_NS = 2.5  # the phase detectors count on both edges of 400 MHz (c3)
 UNIT_NS = 2.5  # the unit of lvdstrigdelay: 8 samples at 3.2 GS/s
 CLOCK_NS = 12.5  # the triggerer's clock (c1, 80 MHz)
 PLL_STEP_NS = 1 / 1.2 / 8  # a phase step of pllmain (an eighth of a period of its 1.2 GHz VCO), 104 ps
+BIT_STEPS = 12  # a bit of the ADC's LVDS data (800 Mb/s, 1.25 ns), in phase steps
+# Where the sweep after a PLL reset finds a board's eye (the step of c1 at its centre), as far as where its samples
+# are goes: half way between where it was found on three boards (two revisions) in about 280 PLL resets at 24 to
+# 45 C, steps -3 to -1, or half a bit later, 3 to 5 (a whole bit on, or before, is the same eye: see data_steps)
+EYE_AFTER_RESET = -1.5
 
 # The constants of the delay formula above (in ns), from the simulation of chained boards with the path delays of
 # firmware 33's timing analysis (adc board firmware/sim/multiboard_check.py fit: the averages of its slow and fast
@@ -123,7 +137,8 @@ def hop_delay(round_trip_ticks, catch_ticks, forward, steps_near=0, steps_far=0)
     The LVDS trigger delay of a hop, from the near board to the far one, in units of 2.5 ns (see the module's
     docstring): from the round trip the near board measured and the time to catch and echo the far board measured
     (both in ticks of 2.5 ns), whether the hop is forward (to the next board), and the boards' LVDS phase steps (of c1)
-    when they were measured, which this takes out: as if neither board had any (phase_delay puts them back).
+    when they were measured, which this takes out: as if neither board had any (phase_delay then puts in where the
+    boards' samples are).
     """
     ns = (round_trip_ticks * PD_TICK_NS / 2 + catch_ticks * PD_TICK_NS / 2 + HOP_CONSTANT_NS[forward]
           + HOP_BOARD_NS[forward] + (steps_near - steps_far) * PLL_STEP_NS)
@@ -151,14 +166,30 @@ def dither_reading_ok(move, first, reading):
 
 def board_delay(hop_delays):
     """A board's LVDS trigger delay (units of 2.5 ns) from those of the hops from the trigger board to it, as if neither
-    board had LVDS phase steps (add phase_delay)."""
+    board had LVDS phase steps (add phase_delay for where the boards' samples are)."""
     return sum(hop_delays) + TRIGGER_BOARD_OFFSET_NS / UNIT_NS
 
 
+def reset_data_steps(eye_centre):
+    """Where a board's stored samples are, in phase steps (see the module's docstring), after a PLL reset: from where
+    the sweep found the eye, c1 at its centre, which says in which half bit its ADC's output came up. A whole number of
+    half bits from EYE_AFTER_RESET; returned with whether the eye was found so far from there (2.5 steps or more) that
+    it could be in the other half bit."""
+    half = BIT_STEPS // 2
+    n = (eye_centre - EYE_AFTER_RESET + half / 2) // half
+    return int(n) * half, abs(eye_centre - EYE_AFTER_RESET - n * half) >= 2.5
+
+
+def data_steps(base, eye_centre, c1, c2=0):
+    """Where a board's stored samples are, in phase steps (see the module's docstring), from its steps of c1 and c2: at
+    base plus c2's steps, where the end of a sweep last found its eye with c1 less c2 at eye_centre (base from
+    reset_data_steps after a PLL reset), and moved by the whole bits c1 less c2 has been stepped since."""
+    return base + BIT_STEPS * ((c1 - c2 - eye_centre + BIT_STEPS // 2) // BIT_STEPS) + c2
+
+
 def phase_delay(steps_trigger_board, steps_board):
-    """What a board's LVDS phase steps (of c1) and the trigger board's add to its LVDS trigger delay (units of 2.5 ns):
-    each step later puts its stored samples and the clock edge that catches the trigger 104 ps later (see the module's
-    docstring)."""
+    """What the boards' data steps (data_steps: where their stored samples are) add to a board's LVDS trigger delay
+    (units of 2.5 ns): each step puts its stored samples 104 ps later, or the trigger board's earlier."""
     return (steps_board - steps_trigger_board) * PLL_STEP_NS / UNIT_NS
 
 

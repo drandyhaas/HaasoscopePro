@@ -14,7 +14,11 @@ Tests of the multi-board LVDS sync handling (lvds_sync, HardwareController) with
   dither       each hop is measured with the phase detectors' clock (c3) at each of its positions: the average is
                within an eighth of a tick of the truth, a position where a phase detector caught its start at another
                edge is left out, and c3 goes back to where it belongs (also when a PLL reset stops the calibration)
-  phase steps  a board's delay follows its c1 phase steps and the trigger board's, once no sweep is going on
+  phase steps  a board's delay follows where its samples are and the trigger board's, once no sweep is going on: a
+               whole bit of c1's steps or a step of c2 moves them, a step of c1 doesn't
+  eye sweeps   where a board's samples are follows its eye: in the half bit where the sweep after a PLL reset finds it
+               (a step either way the same); re-centering after the eye drifted leaves them where they were, also after
+               a whole bit of steps by hand
   tot          the externally triggered boards get the trigger board's time over threshold
 
 Usage (from the software directory):
@@ -259,26 +263,30 @@ def test_dither():
 
 
 def test_phase_steps():
-    """A board's delay follows its c1 phase steps and the trigger board's (once no sweep is going on)."""
+    """A board's delay follows where its samples are and the trigger board's (once no sweep is going on): a whole bit
+    of c1's steps, or a step of c2 (the ADC's clock), moves them; a step of c1 doesn't."""
     hc, state, boards = make(3)
     run_calibration(hc, state, boards, 0, lambda P, E, falling: (20.0, 7.8))
     d, saved = list(state.lvdstrigdelay), dict(state.lvds_calibration_sets[0])
     step = lvds_sync.PLL_STEP_NS / lvds_sync.UNIT_NS
+    def near(b, steps): return abs(state.lvdstrigdelay[b] - (d[b] + steps * step)) < 1e-9
     for b in boards: b.sent = []
     for _ in range(12): hc.do_phase(1, 1, 1, 0, quiet=True)  # board 1 a bit (4 samples) later
-    ok = abs(state.lvdstrigdelay[1] - (d[1] + 12 * step)) < 1e-9 and abs(state.lvdstrigdelay[2] - d[2]) < 1e-9
+    ok = near(1, 12) and near(2, 0)
     ok &= any(c[0] == 8 for c in boards[1].sent) and any(c[0] == 8 for c in boards[2].sent)  # (sent to the boards)
-    hc.do_phase(0, 1, 0, 0, quiet=True)  # the trigger board a step earlier: the others a step later than it
-    ok &= abs(state.lvdstrigdelay[1] - (d[1] + 13 * step)) < 1e-9 and abs(state.lvdstrigdelay[2] - (d[2] + step)) < 1e-9
+    hc.do_phase(0, 1, 0, 0, quiet=True)  # the trigger board's c1 a step earlier: its samples stay
+    ok &= near(1, 12) and near(2, 0)
+    hc.do_phase(0, 2, 1, 0, quiet=True)  # its ADC's clock a step later: the others a step earlier than it
+    ok &= near(1, 11) and near(2, -1)
     state.plljustreset[2] = 3  # (a sweep's steps: the delays follow when it's done)
-    hc.do_phase(2, 1, 1, 0, quiet=True)
-    ok &= abs(state.lvdstrigdelay[2] - (d[2] + step)) < 1e-9
+    hc.do_phase(2, 2, 1, 0, quiet=True)
+    ok &= near(2, -1)
     state.plljustreset[2] = -10
     hc.refresh_lvds_delays()
-    ok &= abs(state.lvdstrigdelay[2] - (d[2] + 2 * step)) < 1e-9
+    ok &= near(2, 0)
     ok &= state.lvds_calibration_sets[0] == saved  # (kept as if no board had steps)
     state.lvdstrigdelay = [0] * 3
-    ok &= hc.restore_lvds_calibration(0) and abs(state.lvdstrigdelay[1] - (d[1] + 13 * step)) < 1e-9
+    ok &= hc.restore_lvds_calibration(0) and near(1, 11)
     # about the same once calibrated again with the steps as they are: the round trip and the time to catch are longer
     # by the far board's steps less the near board's (the far board catches and echoes later), as much as averaging
     # c3's positions tells (each calibration within a 48th of a tick, per hop)
@@ -290,6 +298,71 @@ def test_phase_steps():
               <= 2 * 0.25 / len(lvds_sync.PD_DITHER_STEPS) * len(lvds_sync.hops(0, b)) + 1e-9
               for b in (1, 2))
     check("phase steps", ok, f"delays {d} -> {state.lvdstrigdelay}")
+
+
+def test_eye_sweeps():
+    """Where a board's samples are follows its eye: after a PLL reset, in the half bit where the sweep finds it (a step
+    either way the same); re-centering after the eye drifted leaves them where they were, also after a whole bit of
+    steps by hand (which moved them)."""
+    hc, state, boards = make(2)
+    state.lvds_calibration_sets = {0: {1: 10.0}}  # (board 0 triggers, with a calibration: not calibrated again)
+
+    class Window:
+        plot_manager = type("PlotManager", (), {"show_trigger_lines": lambda self: None})()
+        def sync_depth_ui_from_state(self): pass
+
+    eye = [0]  # where board 1's eye is, in steps of c1: no errors within 3 steps of it (and a bit, 12 steps, on)
+
+    def sweep(after_reset):
+        if after_reset:
+            hc.pllreset(1, chain=False)
+            boards[1].external = hc.use_external_clock[1] = True  # (back on the clock of the board before)
+        else:
+            hc.start_phase_sweep(1)
+        for _ in range(100):
+            if state.plljustreset[1] == -10: break
+            off = (state.phasecs[1][0][1] - eye[0]) % 12
+            bad = 100 if min(off, 12 - off) > 3 else 0
+            hc.adjustclocks(1, bad, 0, 0, 0, 0, Window(), nbaddata=bad)
+        return state.phasecs[1][0][1]
+
+    step = lvds_sync.PLL_STEP_NS / lvds_sync.UNIT_NS
+    def at(c1, samples):
+        return (state.phasecs[1][0][1] == c1 and hc.board_data_steps(1) == samples
+                and abs(state.lvdstrigdelay[1] - (10 + samples * step)) < 1e-9)
+    for e in (3, 4, 5):  # (the eye nearest where the sweep starts: the half bit after the one around -1.5)
+        eye[0] = e
+        sweep(True)
+        ok = at(e, 6) if e == 3 else ok and at(e, 6)
+    eye[0] = 7  # warmer: the eye drifted 2 steps
+    sweep(False)
+    ok &= at(7, 6)
+    hc.do_phase(1, 0, 1, 0, quiet=True); hc.do_phase(1, 1, 1, 0, quiet=True)  # a step by hand
+    ok &= at(8, 6)
+    for _ in range(11): hc.do_phase(1, 0, 1, 0, quiet=True); hc.do_phase(1, 1, 1, 0, quiet=True)  # a bit by hand
+    ok &= at(19, 18)
+    eye[0] = 20
+    sweep(False)  # (re-centering in the eye it's in now)
+    ok &= at(20, 18)
+    hc.do_phase(1, 2, 1, 0, quiet=True)  # the ADC's clock a step later
+    ok &= hc.board_data_steps(1) == 19
+    for _ in range(7):  # c0, c1 and c2 together 7 steps later (as the oversampling calibration steps them): the eye too
+        for out in (0, 1, 2): hc.do_phase(1, out, 1, 0, quiet=True)
+    ok &= hc.board_data_steps(1) == 26
+    eye[0] = 28
+    sweep(False)  # (re-centering, the eye a step on)
+    ok &= at(28, 26)
+    for _ in range(7):
+        for out in (0, 1, 2): hc.do_phase(1, out, 0, 0, quiet=True)
+    ok &= at(21, 19)
+    hc.do_phase(0, 1, 1, 0, quiet=True)  # the trigger board's c1 a step later: its samples stay
+    ok &= hc.board_data_steps(0) == 0 and abs(state.lvdstrigdelay[1] - (10 + 19 * step)) < 1e-9
+    for e, samples in ((-2, 0), (-3, 0), (-6, -6), (1, 0), (2, 6)):  # PLL resets (c2 back too): the eye elsewhere
+        eye[0] = e
+        sweep(True)
+        ok &= at(e, samples)
+    check("eye sweeps", ok, f"c1 {state.phasecs[1][0][1]}, samples {hc.board_data_steps(1)}, "
+                            f"delay {state.lvdstrigdelay[1]:.4f}")
 
 
 def test_tot():
@@ -310,6 +383,7 @@ if __name__ == "__main__":
     test_calibrate()
     test_dither()
     test_phase_steps()
+    test_eye_sweeps()
     test_tot()
     print(f"{sum(results)} of {len(results)} passed")
     sys.exit(0 if all(results) else 1)
