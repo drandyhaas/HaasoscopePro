@@ -134,6 +134,12 @@ board's ADC samples in step when it adjusts a board's clocks, resets the boards 
 checks every few seconds that each board still gets the clock of the board before (e.g. after a sync cable was
 unplugged).
 
+**Board order with mixed board revisions:** chain boards of revision v1.23 and later (the revision ends their serial
+number, e.g. `_v1.24`) before older ones. One line of the cable carries triggers back to the board before, and the
+newer boards terminate it at its receiving end, the older ones at its sending end: from a newer board to an older one
+right before it, nothing terminates it, so no triggers get back, and the newer board's LVDS delay calibration fails. The
+program warns at startup if the boards are in such an order.
+
 For detailed technical information, see [EXTTRIG_ECHO_CALIBRATION.md](EXTTRIG_ECHO_CALIBRATION.md).
 
 ### Trigger Source Management
