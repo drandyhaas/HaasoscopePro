@@ -49,9 +49,27 @@ def version_minor(usb: UsbFt232hSync245mode, quiet: bool = True) -> int:
     return ver
 
 
+BOARD_DESCRIPTION = 'HaasoscopePro USB2'  # the FT232H's description on a HaasoscopePro board (from its EEPROM)
+
+
+def board_serials() -> List[bytes]:
+    """
+    The serial numbers of the connected HaasoscopePro boards: the FTDI devices whose description is BOARD_DESCRIPTION,
+    taken from the driver's list of devices. No device is opened to find them, so other FTDI devices are never touched
+    (another program may be using one, e.g. a Haasoscope's USB2 hat, which is an FT232H too). A device that another
+    program has open is listed without its description, and is skipped.
+    """
+    serials = []
+    for i in range(ftd2xx.createDeviceInfoList()):
+        info = ftd2xx.getDeviceInfoDetail(i, update=False)
+        if info.get("description") == BOARD_DESCRIPTION.encode() and info.get("serial"):
+            serials.append(info["serial"])
+    return serials
+
+
 def connectdevices(nmax: int = 100) -> List[UsbFt232hSync245mode]:
     """
-    Scans for and connects to all available HaasoscopePro boards.
+    Scans for and connects to all available HaasoscopePro boards (only FTDI devices described as BOARD_DESCRIPTION).
 
     Args:
         nmax (int): The maximum number of devices to connect.
@@ -65,33 +83,31 @@ def connectdevices(nmax: int = 100) -> List[UsbFt232hSync245mode]:
               "Install it as described in the README (Quick start, step 2).")
         return []
     try:
-        devices = ftd2xx.listDevices()
-        if devices is None:
-            print("No FTDI devices found.")
+        devices = board_serials()
+        if not devices:
+            print("No HaasoscopePro boards found.")
             return []
 
-        print(f"Found {len(devices)} FTDI devices: {devices}")
+        print(f"Found {len(devices)} HaasoscopePro boards: {devices}")
         for serial_bytes in devices:
             if len(usbs) >= nmax:
                 break
-            # Attempt to connect only to devices with a standard FTDI serial
-            if serial_bytes and serial_bytes.startswith(b'FT'):
-                usb_device = UsbFt232hSync245mode('HaasoscopePro USB2', serial_bytes)
-                if usb_device.good:
+            usb_device = UsbFt232hSync245mode(BOARD_DESCRIPTION, serial_bytes)  # (which checks the description again)
+            if usb_device.good:
 
-                    # Can skip or select particular boards if needed
-                    if usb_device.serial == b'FTAKMEZ1' and False:
-                        #continue
-                        reload_firmware(usb_device)
-                        usb_device.reopen()
-                        sys.exit(-1)
+                # Can skip or select particular boards if needed
+                if usb_device.serial == b'FTAKMEZ1' and False:
+                    #continue
+                    reload_firmware(usb_device)
+                    usb_device.reopen()
+                    sys.exit(-1)
 
-                    # Clear any old data from the USB buffer just in case
-                    if oldbytes(usb_device) > 100000:
-                        raise RuntimeError(
-                            f"Board communication failed with baord {usb_device.serial}.")
+                # Clear any old data from the USB buffer just in case
+                if oldbytes(usb_device) > 100000:
+                    raise RuntimeError(
+                        f"Board communication failed with baord {usb_device.serial}.")
 
-                    usbs.append(usb_device)
+                usbs.append(usb_device)
     except ftd2xx.DeviceError as e:
         print(f"Error listing FTDI devices: {e}")
 
