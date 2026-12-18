@@ -60,6 +60,10 @@ class ScopeState:
         self.tad = [0] * self.num_board
         self.lpf = [0] * (num_boards * num_chan_per_board)
         self.time_skew = [0] * (num_boards * num_chan_per_board)  # Time offset in nanoseconds per channel
+        # Draw the channels corrected for the delays of their inputs (input_delays), as each board's front end has them
+        # (input_delays.front_end; None for a dummy board)
+        self.correct_input_delays = True
+        self.front_ends = [None] * num_boards
         self.channel_names = [''] * (num_boards * num_chan_per_board)  # Custom names for each channel
         self.channel_enabled = [True] * (num_boards * num_chan_per_board)  # Whether channel is enabled (chanonCheck)
 

@@ -2426,6 +2426,7 @@ Outlined if triggering on this channel</string>
     <addaction name="actionLoad_FIR_filter"/>
     <addaction name="separator"/>
     <addaction name="actionBoard_LVDS_delays"/>
+    <addaction name="actionCorrect_input_delays"/>
    </widget>
    <widget class="QMenu" name="menuAdvanced">
     <property name="title">
@@ -3153,6 +3154,20 @@ Outlined if triggering on this channel</string>
   <action name="actionBoard_LVDS_delays">
    <property name="text">
     <string>Board LVDS delays</string>
+   </property>
+  </action>
+  <action name="actionCorrect_input_delays">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="checked">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>Correct input delays</string>
+   </property>
+   <property name="toolTip">
+    <string>Draw each channel moved by the delay of its input, which depends on the input, the 800 MHz antialias setting and the board's revision, relative to the triggering channel</string>
    </property>
   </action>
  </widget>

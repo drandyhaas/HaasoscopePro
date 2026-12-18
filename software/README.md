@@ -156,6 +156,9 @@ For detailed technical information, see [EXTTRIG_ECHO_CALIBRATION.md](EXTTRIG_EC
 - **Board Stabilizer**: Corrects for trigger jitter on the self-triggering board
 - **Extra Trigger Stabilizer**: Fine-grained per-frame stabilization applied across all boards
 - **LVDS Compensation**: Firmware (coarse) + software (fine) dual-layer delay compensation for sample-level precision
+- **Input Delays**: Each channel is drawn corrected for the delay of its input, which depends on the input, the
+  800 MHz antialias setting and the board's revision (up to about 1.6 ns apart), relative to the triggering channel
+  (**Calibration → Correct input delays**, on by default; see `input_delays.py`)
 
 ## Code Architecture
 
@@ -423,6 +426,9 @@ graph TD
 - Supports standard SCPI queries (`*IDN?`, `RATES?`, `DEPTHS?`) and acquisition commands (`START`, `STOP`, `SINGLE`, `FORCE`)
 - Binary waveform data retrieval via `K` command
 - See `test/test_scpi_client.py` for an example client
+
+**`input_delays.py`** - The inputs' delays, per board revision, input and antialias setting, as measured, and the
+per-channel time correction drawn with them
 
 **`spi.py`** - SPI communication helpers
 
