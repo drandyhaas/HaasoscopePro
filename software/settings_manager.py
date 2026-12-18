@@ -211,6 +211,7 @@ def _collect_setup(main_window):
         'oversampling_controls': main_window.ui.actionOversampling_controls.isChecked(),
         'pll_controls': main_window.ui.actionToggle_PLL_controls.isChecked(),
         'auto_oversample_alignment': main_window.ui.actionAuto_oversample_alignment.isChecked(),
+        'correct_input_delays': s.correct_input_delays,
 
         # FIR correction settings (coefficients are saved/loaded separately via .fir files)
         'fir_correction_enabled': s.fir_correction_enabled,
@@ -936,6 +937,9 @@ def _apply_setup(main_window, setup):
             main_window.ui.actionToggle_PLL_controls.setChecked(setup['pll_controls'])
     if 'auto_oversample_alignment' in setup:
         main_window.ui.actionAuto_oversample_alignment.setChecked(setup['auto_oversample_alignment'])
+    if 'correct_input_delays' in setup:
+        s.correct_input_delays = bool(setup['correct_input_delays'])
+        main_window.ui.actionCorrect_input_delays.setChecked(s.correct_input_delays)
 
     # FIR correction settings
     if 'fir_correction_enabled' in setup:
