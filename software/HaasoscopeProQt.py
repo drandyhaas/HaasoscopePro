@@ -12,7 +12,7 @@ from PyQt5.QtCore import Qt
 # Import the new main window and necessary hardware functions
 from main_window import MainWindow
 from utils import oldbytes
-from usbs import connectdevices, orderusbs, tellfirstandlast, version, connect_socket_devices
+from usbs import connectdevices, orderusbs, tellfirstandlast, version, connect_socket_devices, chain_wiring_warning
 from usbs import ftd2xx  # (the ftd2xx package, or a stand-in if the FTDI driver isn't installed)
 from board import clkout_ena
 from utils import get_pwd
@@ -121,6 +121,8 @@ if __name__ == '__main__':
         if len(usbs) > 0:
             tellfirstandlast(usbs)
             clkout_ena(usbs[len(usbs)-1], len(usbs)-1, False, False) # now can turn off clkout on the truly last board, now that we know the ordering
+            wiring_warning = chain_wiring_warning(usbs)  # (shown in a dialog too, see MainWindow.warn_chain_wiring)
+            if wiring_warning: print("WARNING: " + wiring_warning)
 
         # Try to use dummy server if requested via --socket or if no hardware found
         socket_addresses = args.socket if args.socket else None

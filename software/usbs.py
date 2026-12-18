@@ -6,6 +6,7 @@ to determine the physical order of the connected boards.
 
 For testing without hardware, use connect_socket_devices() instead of connectdevices().
 """
+import re
 import sys
 try:
     import ftd2xx
@@ -65,6 +66,47 @@ def board_serials() -> List[bytes]:
         if info.get("description") == BOARD_DESCRIPTION.encode() and info.get("serial"):
             serials.append(info["serial"])
     return serials
+
+
+# Boards of revisions before v1.23 have the 100 Ohm termination of the backward LVDS pair (trig_b: triggers to the boards
+# before, and the echo of the LVDS delay calibration) at its sender; from v1.23 on it is at its receiver (git a0f2044).
+FIRST_REVISION_TERMINATED_AT_RECEIVER = (1, 23)
+
+
+def board_revision(usb):
+    """A board's revision, e.g. (1, 24), from the end of its serial number ("..._v1.24"), or None if the serial doesn't
+    say (as on boards newer than the v1.2x ones)."""
+    serial = getattr(usb, "serial", None)
+    m = re.search(rb"_v(\d+)\.(\d+)$", serial) if isinstance(serial, bytes) else None
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def unterminated_links(usbs: list) -> List[int]:
+    """The boards i (in chain order) whose link to board i + 1 has no termination on its backward pair: board i is of a
+    revision before v1.23 (none at its receiver) and board i + 1 isn't (none at its sender). Nothing gets back through
+    such a link: neither triggers from board i + 1 or later to the boards before, nor the echo that the LVDS delay
+    calibration of board i + 1 needs. (Dummy boards are left out.)"""
+    def old(usb):
+        revision = board_revision(usb)
+        return revision is not None and revision < FIRST_REVISION_TERMINATED_AT_RECEIVER
+    return [i for i in range(len(usbs) - 1)
+            if not any(isinstance(u, UsbSocketAdapter) for u in usbs[i:i + 2]) and old(usbs[i]) and not old(usbs[i + 1])]
+
+
+def chain_wiring_warning(usbs: list) -> str:
+    """A warning about the links found by unterminated_links, or "" if there are none."""
+    links = unterminated_links(usbs)
+    if not links: return ""
+    def name(i):
+        serial = usbs[i].serial.decode(errors="replace")
+        revision = board_revision(usbs[i])
+        return f"board {i} ({serial.split('_v')[0]}, " + (f"v{revision[0]}.{revision[1]:02d})" if revision else "newer than v1.2x)")
+    lines = [f"- {name(i + 1)[0].upper()}{name(i + 1)[1:]} comes right after {name(i)}." for i in links]
+    return ("The boards are chained in an order in which triggers can't get back to the boards before:\n" + "\n".join(lines) +
+            "\nA board of revision v1.23 or later can't send triggers back to a board of an older revision right before "
+            "it in the chain (nothing terminates that line of the cable between them), so triggers from it, or from the "
+            "boards after it, don't reach the boards before it, and the calibration of its trigger delay fails.\n"
+            "Chain the boards of revision v1.23 and later first.")
 
 
 def connectdevices(nmax: int = 100) -> List[UsbFt232hSync245mode]:

@@ -36,6 +36,7 @@ from board import setupboard
 from utils import get_pwd
 from dummy_scope.USB_Socket import UsbSocketAdapter
 from usbs import ftd2xx  # (the ftd2xx package, or a stand-in if the FTDI driver isn't installed)
+from usbs import chain_wiring_warning
 
 pwd = get_pwd()
 print(f"Current dir is {pwd}")
@@ -197,8 +198,9 @@ class MainWindow(TemplateBaseClass):
                     self.ui.trigger_delay_box.setEnabled(False)
                     self.ui.trigger_holdoff_box.setEnabled(False)
                     print("Warning: Firmware v30+ needed for trigger delay and holdoff, disabling control.")
-                # Offer boards with older firmware the one this software comes with (once the window is shown)
-                QtCore.QTimer.singleShot(1000, self.offer_firmware_update)
+                # Once the window is shown: warn about a board order in which triggers can't get back, then offer
+                # boards with older firmware the one this software comes with
+                QtCore.QTimer.singleShot(1000, lambda: (self.warn_chain_wiring(), self.offer_firmware_update()))
 
         else:  # Handle the case where no boards were found
             print("WARNING: No Haasoscope Pro boards found. Running in offline mode.")
@@ -2656,6 +2658,12 @@ class MainWindow(TemplateBaseClass):
         """A board's firmware version as text: e.g. "33", or "32.3" for the firmware that still had minor versions."""
         version, minor = self.state.firmwareversion[board], self.state.firmwareversion_minor[board]
         return f"{version}.{minor}" if minor > 0 else f"{version}"
+
+    def warn_chain_wiring(self):
+        """Warns, in a dialog, if the boards are chained in an order in which triggers can't get back to the boards
+        before (see usbs.unterminated_links)."""
+        text = chain_wiring_warning(self.controller.usbs)
+        if text: QMessageBox.warning(self, "Board order", text)
 
     def offer_firmware_update(self):
         """At startup: if any board has older firmware than the one this software works with and comes with

@@ -889,6 +889,10 @@ class HardwareController:
             elif self._lvds_echo_reading_old(B, E): return
         if state.lvds_calibration_cycles >= state.lvds_calibration_max_cycles:
             error_msg = f"Board {E}: Calibration timed out after {state.lvds_calibration_max_cycles} cycles"
+            link = min(E, lvds_sync.echo_partner(B, E))
+            if link in unterminated_links(self.usbs):
+                error_msg += (f" (board {link + 1}'s revision can't send triggers back to board {link}: chain the boards "
+                              f"of revision v1.23 and later first)")
             print(f"  FAILED: {error_msg}")
             state.lvds_calibration_results.append(error_msg)
             self._next_lvds_calibration_board()  # (it keeps its delay from before)
