@@ -80,13 +80,26 @@ set_min_delay -from [get_ports asmi* ] -10
 set_max_delay -to [get_ports asmi* ] 10
 set_min_delay -to [get_ports asmi* ] -10 
 
-## FT232H synchronous FIFO (FT245 mode), from the table of its signal timings in FTDI's datasheets (FT232H, and FT2232H
-## v2.21 table 4.1): it changes its outputs 1 to 7.15 ns after the rising edge of its 60 MHz CLKOUT (ftdi_clk), and needs
-## its inputs 8 ns before that edge and 0 after. (The board's traces add little, and about as much to the clock as to the
-## others.)
-set_input_delay -clock ftdi_clk -max 7.15 [get_ports {ftdi_data* ftdi_rxf_n ftdi_txe_n}]
-set_input_delay -clock ftdi_clk -min 1 [get_ports {ftdi_data* ftdi_rxf_n ftdi_txe_n}]
-set_output_delay -clock ftdi_clk -max 8 [get_ports {ftdi_data* ftdi_oe_n ftdi_rd_n ftdi_wr_n}]
+## FT232H synchronous FIFO (FT245 mode). Its datasheet (DS_FT232H.pdf, v2.0, table 4.1) times its pins from the rising
+## edge of its 60 MHz CLKOUT at its own pin: RXF#, TXE# and the read data change 0 to 9 ns after it (t4, t5, t11), and
+## OE#, RD#, WR# and the write data must be there 7.5 ns before it, with no hold (t7 to t15). (These constraints had
+## 1 to 7.15 ns and 8 ns before, which aren't the FT232H's numbers.) ftdi_clk is CLKOUT at the FPGA's pin A11, a
+## dedicated clock pin: later than at the FT232H by its 23.7 mm trace (0.15 ns) and the 39 ohm R184 into the pin's load
+## (about 0.25 ns). The other signals' traces are 26 to 44 mm (0.17 to 0.28 ns; the data pins all get FTDI_DATA0's,
+## the longest). So:
+## - Into the FPGA: at most 9 + 0.28 - 0.15 ns, at least 0 + 0.17 - 0.4 ns after ftdi_clk. The FT232H's outputs and
+##   CLKOUT carry about the same load, so its slowing of their edges cancels.
+## - Out of the FPGA: 7.5 ns before the FT232H's edge, which is 0.4 ns + 0.6 ns before ftdi_clk, plus the trace. The
+##   0.6 ns allows for CLKOUT's load slowing its edge at the FT232H's pin after the chip's own clock, at which it
+##   samples (an estimate: the datasheet gives no load). The outputs' own loads (the FT232H's pin and the trace) are in
+##   coincidence.qsf (10 pF each). No credit is taken for the traces in the hold checks.
+## Modelled so, the build that these were added with has 0.98 ns of setup slack or more on every pin at the slow 85 C
+## corner (WR# the least), and 0.37 ns of hold slack or more (the read data, at the fast corner).
+set_input_delay -clock ftdi_clk -max 9.13 [get_ports {ftdi_data*}]
+set_input_delay -clock ftdi_clk -max 9.03 [get_ports {ftdi_rxf_n ftdi_txe_n}]
+set_input_delay -clock ftdi_clk -min -0.23 [get_ports {ftdi_data* ftdi_rxf_n ftdi_txe_n}]
+set_output_delay -clock ftdi_clk -max 8.78 [get_ports {ftdi_data*}]
+set_output_delay -clock ftdi_clk -max 8.68 [get_ports {ftdi_oe_n ftdi_rd_n ftdi_wr_n}]
 set_output_delay -clock ftdi_clk -min 0 [get_ports {ftdi_data* ftdi_oe_n ftdi_rd_n ftdi_wr_n}]
 
 set_min_delay -from [get_ports spimiso* ] 0

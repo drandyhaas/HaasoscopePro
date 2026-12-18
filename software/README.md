@@ -403,6 +403,11 @@ graph TD
 - Retrieves and parses binary waveform data
 - Usage: `python test/test_scpi_client.py [host] [port]`
 
+**`test/usb_stress.py`** - USB stress test of a connected board
+- Sends millions of commands with checked replies, and reads gigabytes of the event memory back, comparing every byte
+- Sets the board up with the program first; writes nothing to the flash
+- Usage: `python test/usb_stress.py [--minutes 30]`; exits with 0 if there were no USB errors
+
 ### Utility Modules
 
 **`calibration.py`** - Calibration data management
