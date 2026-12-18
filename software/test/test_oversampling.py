@@ -167,8 +167,7 @@ def test_lvds():
             s.dotwochannel = [False, two]
             s.downsamplemerging_board = [1, 1]
             s.downsamplemergingcounter = [0, 0]
-            dp = DataProcessor.__new__(DataProcessor)
-            dp.state = s
+            dp = DataProcessor(s)
             per = (2 if two else 1) * D * T  # ns per sample as stored
             w = 0.0
             # measured delays come in quarter units, less the 6.4 units of the board offset (hardware_controller)

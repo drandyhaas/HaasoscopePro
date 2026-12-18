@@ -11,6 +11,10 @@ Tests of the trigger stabilizers on synthetic traces: no hardware and no display
   units       the largest shift is distcorrtol * downsamplefactor ns whatever the display's time units
   disable     turning the stabilizer off puts the time axis back
   pulse       the pulse stabilizer aligns on the middle of a noisy edge, the same from event to event
+  lvdsfraction an externally triggered board's LVDS trigger delay is drawn to a part of a sample: the samples move
+              by whole places and its time axis by the rest, stabilizer or not (not for an oversampling pair)
+  placement   a board triggered by another draws an edge where the trigger board does, whatever the trigger's place in
+              a time slot, in any mix of single- and two-channel mode, with and without downsampling
   scpi        the trigger phase sent to SCPI clients is the shift the samples are drawn with
 
 Usage (from the software directory):
@@ -179,6 +183,91 @@ def test_pulse():
           f"mean {np.mean(levels):.1f}, std {np.std(levels):.1f} (edge from -500 to 500)")
 
 
+def test_lvds_fraction():
+    """An externally triggered board's LVDS trigger delay is made up to a part of a sample: whole places for its
+    samples, and the rest on its time axis, stabilizer or not; not for an oversampling pair, interleaved as it is."""
+    from data_processor import lvds_coarse_words
+    ok, detail = True, ""
+    for two, ds in ((False, 1), (True, 1), (False, 2)):
+        for d in (0.30, 0.33, 0.36, 5.07, -0.2):
+            for stab in (False, True):
+                sc = Scope(two=(False, two), downsamplefactor=ds)
+                s = sc.s
+                s.trig_stabilizer_enabled = stab
+                s.lvdstrigdelay[1], s.toff[1] = 0, 0
+                base = sc.dp._calculate_downsample_offset(0, 0, 1)  # (no delay)
+                base_frac = sc.dp.place_fraction[1]
+                s.lvdstrigdelay[1], s.toff[1] = d, 3
+                new = sc.dp._calculate_downsample_offset(0, 0, 1)
+                frac = sc.dp.place_fraction[1]
+                whole = (base - base_frac) - (new - frac)  # (how much less far back it is placed, all told)
+                frac = frac - base_frac
+                factor = 2 if two else 1
+                want = (3 + 8 * d - 40 * ds * lvds_coarse_words(s, 1)) / ds / factor  # samples as stored
+                for b in (0, 1): sc.set_edge(b, 0.4 * sc.step if stab else None)
+                sc.stabilize()
+                stabilizer = s.distcorr[0] / sc.scale(1) if s.distcorr[0] is not None else 0.0
+                axis_ok = np.allclose(sc.xy[2][0], np.arange(NSAMP) * sc.step + sc.dp.place_fraction[1] * sc.step - stabilizer,
+                                      rtol=0, atol=1e-9)
+                good = abs(whole - want) < 1e-9 and abs(frac) <= 1 and axis_ok and (not stab or s.distcorr[0])
+                if not good:
+                    ok, detail = False, f"two {two} ds {ds} delay {d} stabilizer {stab}: whole {whole}, part {frac}, want {want}"
+    sc = Scope()
+    s = sc.s
+    s.dooversample = [True, True]
+    s.lvdstrigdelay[1] = 0.33
+    sc.dp._calculate_downsample_offset(0, 0, 1)
+    s.trig_stabilizer_enabled = False
+    sc.stabilize()
+    ok &= sc.dp.place_fraction[1] == 0 and sc.axis_plain(1)
+    check("lvdsfraction: an external board's LVDS delay is drawn to a part of a sample", ok, detail)
+
+
+def test_placement():
+    """A board triggered by another one draws an edge where the trigger board does, whatever the trigger's place within
+    a time slot, with either board in single- or two-channel mode (whose samples are TWO_CHANNEL_DELAY later), the
+    trigger on either channel, with and without downsampling."""
+    from data_processor import TWO_CHANNEL_DELAY as D
+    worst, bad = 0.0, ""
+    for two in ((False, True), (True, False), (False, False), (True, True)):
+        for ds in (1, 2, 4):
+            for chan in ((0, 1) if two[0] else (0,)):
+                sc = Scope(two=two, downsamplefactor=ds)
+                s = sc.s
+                s.toff = [0, 0]
+                s.downsamplemerging_board, s.downsamplemergingcounter = [1, 1], [0, 0]
+                # where the trigger board fired: a single-channel one at any sample of the window, a two-channel one
+                # at a sample of its trigger channel (buses 0 and 2, or 1 and 3), in the time slot and bus it says
+                fired = ([(P // 4, P % 4, P) for P in range(80)] if not two[0] else
+                         [(k // 2, 2 * (k % 2) + chan, 2 * k + D) for k in range(40)])
+                for slot, bus, at in fired:
+                    for u in (0.1, 0.5, 0.9):
+                        scale = [(2 if t else 1) * ds for t in two]  # samples at the full rate per sample as stored
+                        te = at - u * scale[0]  # (the edge crossed between the trigger board's sample before and that)
+                        offs = [sc.dp._calculate_downsample_offset(slot, bus, b) for b in (0, 1)]
+                        for b in (0, 1):
+                            per_clock = 20 if two[b] else 40
+                            K = int(s.triggerpos) + 1 + s.triggershift
+                            q = np.arange(NSAMP)
+                            # each place's time at the full rate
+                            tau = (q + offs[b] - K * per_clock) * scale[b] + (D if two[b] else 0)
+                            thr = trigger_threshold(s, b)
+                            sc.xy[2 * b][1] = np.clip(thr + 300 * s.yscale * (tau - te), -30000 * s.yscale,
+                                                      30000 * s.yscale)
+                            sc.xy[2 * b][0] = np.arange(NSAMP) * sc.step
+                        s.totdistcorr = [0, 0]
+                        sc.stabilize()
+                        d0, d1 = sc.drawn(0), sc.drawn(1)
+                        if d0 is None or d1 is None:
+                            bad = f"{two} ds {ds} at {at}: no edge"; worst = 99; continue
+                        if abs(d1 - d0) > worst:
+                            worst = abs(d1 - d0)
+                            bad = (f"two-channel {two} ds {ds} trigger channel {chan} at {at} u {u}: "
+                                   f"{(d1 - d0) / sc.step * ds:+.3f} samples at the full rate")
+    check("placement: a board triggered by another draws the edge where it does, any channel modes and trigger place",
+          worst < 1e-6, f"worst: {bad}" if worst >= 1e-6 else "")
+
+
 def test_scpi():
     from SCPIsocket import DataSocket
 
@@ -206,7 +295,7 @@ def test_scpi():
 
 if __name__ == "__main__":
     for t in (test_single, test_noedge, test_extboards, test_mixed, test_falling, test_units, test_disable,
-              test_pulse, test_scpi):
+              test_pulse, test_lvds_fraction, test_placement, test_scpi):
         t()
     print(f"{sum(results)}/{len(results)} checks pass")
     sys.exit(0 if all(results) else 1)
