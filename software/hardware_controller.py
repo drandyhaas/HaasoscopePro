@@ -54,6 +54,10 @@ class HardwareController:
         self.lvds_counts = None  # and the phase detectors' measurement counts at the last reading
         self.lvds_flipped = False  # whether the calibration changed the current board's capture edge already
         self.lvds_implausible = False  # whether it said the current board's reading was implausible already
+        self.lvds_dither_idx = 0  # where the current hop's measurement is in lvds_sync.PD_DITHER_STEPS
+        self.lvds_dither_readings = []  # and its measurements so far: (round trip, time to catch and echo) in ticks
+        self.lvds_dither_dropped = False  # whether it said that one was left out already
+        self.pd_clock_moves = {}  # the boards whose c3 is moved from where it belongs (with c1): {board: steps}
         self.clock_lost = [False] * self.num_board  # a board without the clock from the board before (see check_clock_chain)
 
     def setup_all_boards(self):
@@ -212,6 +216,7 @@ class HardwareController:
             print(f"Pll reset sent to board {board}")
             s.phasecs[board] = [[0] * 5 for _ in range(4)]
             s.clock_compensation[board] = 0
+            self.pd_clock_moves.pop(board, None)  # (its c3 is back with c1)
             if chain and board > 0 and not isinstance(usb, UsbSocketAdapter):
                 time.sleep(0.01)  # (it locks within a ms)
                 self.use_external_clock[board] = False  # (a reset starts it on its own oscillator)
@@ -413,6 +418,7 @@ class HardwareController:
             # When all boards are done, check that they are all running off the clock from the board before
             if all(x == -10 for x in s.plljustreset):
                 self.check_clock_chain()
+                self.refresh_lvds_delays()  # (the sweeps moved the boards' LVDS phase steps)
 
             # Check if ALL boards have finished their calibration sequences.
             all_calibrations_finished = all(status == -10 for status in s.plljustreset)
@@ -794,6 +800,8 @@ class HardwareController:
         the opposite step on all of the next board's clocks, so that only this board's clock moves.
         c1 also starts the phase detectors' measurements, which run on c3 (400 MHz): step c3 with it, so that they
         always catch the start at the same edge of c3 (see phase_detector.v).
+        A step of c1 moves the samples the board stores at the clock edge that catches a trigger, so its LVDS trigger
+        delay follows it (see lvds_sync), or all the other boards' if it's the trigger board.
         """
         outs = [plloutnum, 3] if pllnum == 0 and plloutnum == 1 else [plloutnum]
         for out in outs:
@@ -804,6 +812,8 @@ class HardwareController:
         nxt = board + 1
         if pllnum == 0 and plloutnum == 1 and nxt < self.num_board and self.use_external_clock[nxt]:
             self.step_all_clocks(nxt, not updown)
+        if pllnum == 0 and plloutnum == 1 and all(x == -10 for x in self.state.plljustreset):
+            self.refresh_lvds_delays()  # (a step by hand, or the oversampling calibration's: a sweep does it at its end)
 
     def calibrate_lvds_delays(self):
         """
@@ -854,13 +864,33 @@ class HardwareController:
         self.lvds_counts = None
         self.lvds_flipped = False
         self.lvds_implausible = False
+        self.lvds_dither_idx = 0
+        self.lvds_dither_readings = []
+        self.lvds_dither_dropped = False
 
     def _abort_lvds_calibration(self):
         """Stops the LVDS delay calibration (the boards keep the delays they had)."""
         state = self.state
         state.lvds_calibration_active = False
         state.doexttrigecho = [False] * self.num_board
+        self._end_pd_clock_moves()
         print("LVDS delay calibration stopped")
+
+    def _move_pd_clocks(self, boards, move):
+        """Moves c3, the clock of the phase detectors only, of the boards to move phase steps from where it belongs
+        (with c1), for the LVDS delay calibration (see lvds_sync.PD_DITHER_STEPS); 0 moves it back."""
+        for board in boards:
+            if isinstance(self.usbs[board], UsbSocketAdapter): continue  # (dummy boards' measurements don't move)
+            now = self.pd_clock_moves.get(board, 0)
+            for _ in range(abs(move - now)):
+                self.do_phase(board, 3, move > now, pllnum=0, quiet=True)
+            if move: self.pd_clock_moves[board] = move
+            else: self.pd_clock_moves.pop(board, None)
+
+    def _end_pd_clock_moves(self):
+        """Moves c3 of all boards back to where it belongs."""
+        for board in list(self.pd_clock_moves):
+            self._move_pd_clocks((board,), 0)
 
     def _read_phase_detector(self, board, sub):
         """A phase detector measurement of a board (command 2, 12 or 13): (ticks of 2.5 ns, count mod 4 or None), or
@@ -888,6 +918,11 @@ class HardwareController:
                 if self._lvds_echo_reading(B, E): return
             elif self._lvds_echo_reading_old(B, E): return
         if state.lvds_calibration_cycles >= state.lvds_calibration_max_cycles:
+            if self.lvds_dither_readings:  # (measured with c3 in some of its positions: take those)
+                print(f"  Board {E}: measured with the phase detectors' clock in {len(self.lvds_dither_readings)} of "
+                      f"its {len(lvds_sync.PD_DITHER_STEPS)} positions only")
+                self._lvds_hop_done(B, E)
+                return
             error_msg = f"Board {E}: Calibration timed out after {state.lvds_calibration_max_cycles} cycles"
             link = min(E, lvds_sync.echo_partner(B, E))
             if link in unterminated_links(self.usbs):
@@ -902,7 +937,9 @@ class HardwareController:
         Takes the hop to the echoing board E from its neighbour P towards the trigger board B: P's round trip and E's
         time to catch and echo (see lvds_sync). Each must be a new measurement (their counts one up from the last
         reading's), and two readings in a row must agree. If the trigger arrives at E close to its clock edge, E
-        catches it on the other edge from then on, and the hop is measured again. Returns True when the hop is done.
+        catches it on the other edge from then on, and the hop is measured again. Then one reading with c3 of P and E
+        moved to each of the other positions of lvds_sync.PD_DITHER_STEPS (the average over them all takes care of one
+        that's off by a phase detector step). Returns True when the hop is done.
         """
         state = self.state
         P = lvds_sync.echo_partner(B, E)
@@ -928,29 +965,57 @@ class HardwareController:
         if self.lvds_readings and any(abs(a - b) > 0.5 for a, b in zip(reading, self.lvds_readings[-1])):
             self.lvds_readings = []
         self.lvds_readings.append(reading)
-        if len(self.lvds_readings) < 2: return False
-        rt_ticks = (self.lvds_readings[-1][0] + self.lvds_readings[-2][0]) / 2
-        catch_ticks = (self.lvds_readings[-1][1] + self.lvds_readings[-2][1]) / 2
+        use = self.lvds_readings[-2:] if self.lvds_dither_idx == 0 else self.lvds_readings[-1:]
+        if len(use) < (2 if self.lvds_dither_idx == 0 else 1): return False
+        rt_ticks = sum(r[0] for r in use) / len(use)
+        catch_ticks = sum(r[1] for r in use) / len(use)
 
-        falling = lvds_sync.wants_falling_edge(catch_ticks, forward)
-        if falling != state.lvds_falling[E][side] and not self.lvds_flipped:
-            phase = lvds_sync.arrival_phase_ns(catch_ticks, forward)
-            print(f"  Board {E}: the trigger from board {P} arrives {phase:.1f} ns after its clock edge: catching it on "
-                  f"the {'falling' if falling else 'rising'} edge")
-            state.lvds_falling[E][side] = falling
-            self.lvds_flipped = True  # (just once: the new edge can't be close to it too)
-            self.lvds_readings, self.lvds_counts = [], None
+        if self.lvds_dither_idx == 0:  # (c3 where it belongs)
+            falling = lvds_sync.wants_falling_edge(catch_ticks, forward)
+            if falling != state.lvds_falling[E][side] and not self.lvds_flipped:
+                phase = lvds_sync.arrival_phase_ns(catch_ticks, forward)
+                print(f"  Board {E}: the trigger from board {P} arrives {phase:.1f} ns after its clock edge: catching it "
+                      f"on the {'falling' if falling else 'rising'} edge")
+                state.lvds_falling[E][side] = falling
+                self.lvds_flipped = True  # (just once: the new edge can't be close to it too)
+                self.lvds_readings, self.lvds_counts = [], None
+                return False
+
+        measured, move = (rt_ticks, catch_ticks), lvds_sync.PD_DITHER_STEPS[self.lvds_dither_idx]
+        if not self.lvds_dither_readings or lvds_sync.dither_reading_ok(move, self.lvds_dither_readings[0], measured):
+            self.lvds_dither_readings.append(measured)
+        elif not self.lvds_dither_dropped:  # (once per board)
+            print(f"  Board {E}: with the phase detectors' clock moved {move} steps, one caught its start at another "
+                  f"edge (round trip {rt_ticks}, catch {catch_ticks} ticks): left that out")
+            self.lvds_dither_dropped = True
+        self.lvds_dither_idx += 1
+        if self.lvds_dither_idx < len(lvds_sync.PD_DITHER_STEPS):
+            self._move_pd_clocks((P, E), lvds_sync.PD_DITHER_STEPS[self.lvds_dither_idx])
+            self.lvds_readings = []  # (the counts go on: the next event's measurements are new ones)
+            state.lvds_calibration_cycles = 0  # (each position gets its cycles)
             return False
+        self._lvds_hop_done(B, E)
+        return True
 
+    def _lvds_hop_done(self, B, E):
+        """Takes the hop to the echoing board E as its measurements give it (averaged over the positions of c3 they were
+        taken at), moves c3 back, and goes on to the next board."""
+        state = self.state
+        P = lvds_sync.echo_partner(B, E)
+        forward = E > B
+        self._end_pd_clock_moves()
+        n = len(self.lvds_dither_readings)
+        rt_ticks = sum(r[0] for r in self.lvds_dither_readings) / n
+        catch_ticks = sum(r[1] for r in self.lvds_dither_readings) / n
         hop = lvds_sync.hop_delay(rt_ticks, catch_ticks, forward, state.phasecs[P][0][1], state.phasecs[E][0][1])
         state.lvds_hops[(P, E)] = hop
         direction = "forward" if forward else "backward"
         result_str = f"Board {E}: hop from board {P} {hop:.2f} units ({direction})"
         state.lvds_calibration_results.append(result_str)
-        print(f"  OK: {result_str} (round trip {rt_ticks}, catch {catch_ticks} ticks)")
+        print(f"  OK: {result_str} (round trip {rt_ticks:g}, catch {catch_ticks:g} ticks; averaged over {n} positions "
+              f"of the phase detectors' clock)")
         self.lvds_measured_boards.append(E)
         self._next_lvds_calibration_board()
-        return True
 
     def _lvds_echo_reading_old(self, B, E):
         """As _lvds_echo_reading, for firmware before 33: the trigger board's round trip to E (two readings in a row
@@ -982,7 +1047,7 @@ class HardwareController:
 
     def _lvds_delays_from_hops(self, trigger_board):
         """The LVDS trigger delays of the other boards from the hops measured, {board: delay}, for the boards whose
-        hops from trigger_board are all known."""
+        hops from trigger_board are all known, as if no board had LVDS phase steps (see _apply_lvds_delays)."""
         state = self.state
         out = {}
         for board in range(self.num_board):
@@ -999,25 +1064,47 @@ class HardwareController:
         """
         state = self.state
         state.lvds_calibration_active = False
+        self._end_pd_clock_moves()
         print("=== Calibration Complete ===")
         if not self.lvds_measured_boards:
             return  # nothing new: keep any saved calibration as it was
         trigger_board = state.lvds_calibration_trigger_board
-        for board, delay in self._lvds_delays_from_hops(trigger_board).items():
+        measured = self._lvds_delays_from_hops(trigger_board)
+        # Save this calibration set for the current trigger source board, as if no board had LVDS phase steps: the
+        # boards it didn't measure (all before firmware 33) with their delays as they are, less what their steps add
+        state.lvds_calibration_sets[trigger_board] = {
+            board: measured[board] if board in measured
+            else state.lvdstrigdelay[board] - self._phase_delay(trigger_board, board)
+            for board in range(self.num_board) if state.doexttrig[board]}
+        self._apply_lvds_delays(trigger_board)
+        for board in measured:
             if state.doexttrig[board]:
-                state.lvdstrigdelay[board] = delay
-                print(f"  Board {board}: LVDS trigger delay {delay:.2f} units of 2.5 ns")
+                print(f"  Board {board}: LVDS trigger delay {state.lvdstrigdelay[board]:.2f} units of 2.5 ns")
 
-        # Save this calibration set for the current trigger source board
-        state.lvds_calibration_sets[trigger_board] = {board: state.lvdstrigdelay[board]
-                                                      for board in range(self.num_board) if state.doexttrig[board]}
-        # Update trigger info for all ext-trig boards since lvdstrigdelay values changed
+    def _phase_delay(self, trigger_board, board):
+        """What the boards' LVDS phase steps as they are now add to board's LVDS trigger delay (lvds_sync.phase_delay)."""
+        s = self.state
+        return lvds_sync.phase_delay(s.phasecs[trigger_board][0][1], s.phasecs[board][0][1])
+
+    def _apply_lvds_delays(self, trigger_board):
+        """Sets the LVDS trigger delays of the boards from the calibration saved for trigger_board, with the boards'
+        LVDS phase steps as they are now, and sends them."""
+        s = self.state
+        for board, delay in s.lvds_calibration_sets[trigger_board].items():
+            s.lvdstrigdelay[board] = delay + self._phase_delay(trigger_board, board)
         self.send_ext_trigger_info()
+
+    def refresh_lvds_delays(self):
+        """Has the LVDS trigger delays follow the boards' LVDS phase steps after they moved (see lvds_sync), if the
+        trigger board has a calibration."""
+        trigger_board = self.trigger_source()
+        if trigger_board in self.state.lvds_calibration_sets: self._apply_lvds_delays(trigger_board)
 
     def restore_lvds_calibration(self, trigger_board):
         """
         Restore previously saved LVDS calibration for a specific trigger source board: the delays saved for it, or
-        else ones from the hops measured before (with other trigger boards), if all are known.
+        else ones from the hops measured before (with other trigger boards), if all are known; with the boards' LVDS
+        phase steps as they are now.
 
         Args:
             trigger_board: The board index that will be the trigger source
@@ -1026,15 +1113,11 @@ class HardwareController:
             bool: True if calibration was restored, False if no saved calibration exists
         """
         state = self.state
-        saved_calibration = state.lvds_calibration_sets.get(trigger_board)
-        if saved_calibration is None:
+        if trigger_board not in state.lvds_calibration_sets:
             from_hops = self._lvds_delays_from_hops(trigger_board)
             if len(from_hops) < self.num_board - 1: return False
-            saved_calibration = state.lvds_calibration_sets[trigger_board] = from_hops
-        for board, delay in saved_calibration.items():
-            state.lvdstrigdelay[board] = delay
-        # Update trigger info for all boards with restored delays
-        self.send_ext_trigger_info()
+            state.lvds_calibration_sets[trigger_board] = from_hops
+        self._apply_lvds_delays(trigger_board)
         return True
 
     BOOT_WAIT = 2  # seconds: a board about to start its main firmware (after a reload) has done so after this

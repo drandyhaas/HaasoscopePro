@@ -360,8 +360,9 @@ def run_scenario(idx, sc, delays, quiet=False):
         if E == B: continue
         hs = lvds_sync.hops(B, E)
         if all(h in hops for h in hs):
-            L[E] = lvds_sync.board_delay([lvds_sync.hop_delay(hops[h][0], hops[h][1], hops[h][2], sc["steps"][h[0]],
-                                                              sc["steps"][h[1]]) for h in hs])
+            L[E] = (lvds_sync.board_delay([lvds_sync.hop_delay(hops[h][0], hops[h][1], hops[h][2], sc["steps"][h[0]],
+                                                               sc["steps"][h[1]]) for h in hs])
+                    + lvds_sync.phase_delay(sc["steps"][B], sc["steps"][E]))
     # the delays needed (data without delays), per board and per hop
     need, spread = hop_truths(sc, edge_positions(sc, run_sim(sc, delays, plan_data(sc, falling, rng, {}), f"{idx}_d0"), {}))
     for (P, E), (rt, catch, forward, truephase, fall) in hops.items():
@@ -376,7 +377,8 @@ def run_scenario(idx, sc, delays, quiet=False):
         if not offs or E not in need:
             log.append(f"  board {E}: no edges"); ok = False; continue
         # What the calibration can do: per hop, the phase detectors' resolution (half a tick at the end of each of
-        # the two measurements that isn't in step with the board's clock: up to 0.625 ns) and lvds_sync's constants
+        # the two measurements that isn't in step with the board's clock: up to 0.625 ns; the software averages it
+        # out over positions of the phase detectors' clock, which this calibration doesn't) and lvds_sync's constants
         # (the slow and fast timing models differ from them by up to 0.2 ns, and a little more for the FPGA's paths
         # placed freely); and a sample as stored. Skew between a cable's trigger pairs puts it off by half of it
         # (expect), which the echo can't see.
@@ -414,25 +416,24 @@ def run(software, names, workers=6, fitonly=False):
 def fit_constants(fits):
     """The constants of lvds_sync's formulas that fit the simulation best, per model and direction."""
     import lvds_sync
-    print("--- fit: per hop, the delay needed (ns) less round trip/2 + catch/2 - step term, and catch - wait")
+    print("--- fit: per hop, the delay needed (ns) less round trip/2 + catch/2, and catch - wait")
     for model in ("slow", "fast"):
         for forward in (True, False):
             rows = [f for f in fits if f["model"] == model and f["forward"] == forward]
             if not rows: continue
-            ks = [f["need_ns"] - (f["rt"] + f["catch"]) * lvds_sync.PD_TICK_NS / 2
-                  - (f["sP"] - f["sE"]) * lvds_sync.PLL_STEP_NS for f in rows]
+            ks = [f["need_ns"] - (f["rt"] + f["catch"]) * lvds_sync.PD_TICK_NS / 2 for f in rows]
             # the wait from the arrival to the capturing clock edge, and to the edge the echo goes out on (the next)
             cw = []
             for f in rows:
                 wait = (12.5 - f["phase"]) % 12.5 if not f["falling"] else (6.25 - f["phase"]) % 12.5 + 6.25
                 cw.append(f["catch"] * lvds_sync.PD_TICK_NS - wait)
-            # (and, as a check of the step term, its coefficient fitted too: it should be about 1)
-            x = np.array([(f["sP"] - f["sE"]) * lvds_sync.PLL_STEP_NS for f in rows])
-            y = np.array([f["need_ns"] - (f["rt"] + f["catch"]) * lvds_sync.PD_TICK_NS / 2 for f in rows])
-            slope = np.polyfit(x, y, 1)[0] if np.ptp(x) > 0 else float("nan")
+            # (and, as a check that the delay needed moves with the boards' phase steps just as the measurements do,
+            # its slope against the difference of the steps: it should be about 0)
+            x = np.array([(f["sE"] - f["sP"]) * lvds_sync.PLL_STEP_NS for f in rows])
+            slope = np.polyfit(x, np.array(ks), 1)[0] if np.ptp(x) > 0 else float("nan")
             print(f"  {model} {'forward ' if forward else 'backward'}: hop constant {np.mean(ks):7.3f} ns "
                   f"(from {min(ks):.3f} to {max(ks):.3f}, {len(ks)} hops); catch constant {np.mean(cw):7.3f} ns "
-                  f"(from {min(cw):.3f} to {max(cw):.3f}); step term's coefficient {slope:.2f}")
+                  f"(from {min(cw):.3f} to {max(cw):.3f}); slope against the steps {slope:.2f}")
 
 
 if __name__ == "__main__":

@@ -379,6 +379,9 @@ class DataProcessor:
         self.state = state
         self.nsubsamples = 50  # 10*4 (clks) + 8 (strs) + 2 (beef)
         self.lastclk = -1
+        # per externally triggered board: the part of a sample its LVDS trigger delay leaves after moving its samples
+        # by whole places (_calculate_downsample_offset), which _apply_board_stabilizer moves its time axis by
+        self.lvds_fraction = {}
 
     def process_board_data(self, data, board_idx, xy_data_array):
         """
@@ -502,11 +505,20 @@ class DataProcessor:
             # samples of the channel as stored: rounded once, to the nearest sample. (Each was rounded down before, so
             # when downsampling the board sat up to two samples off. The firmware moves whole words in both channel
             # modes: taking it as pairs of words in two-channel mode put such a board a word off when it moves an odd
-            # number.)
+            # number.) What is left of the LVDS trigger delay, a part of a sample, it's drawn later by: its time axis
+            # moves (see _apply_board_stabilizer), so that it's in place to a part of a sample, not to a sample, and
+            # doesn't jump by one when its delay moves a little. Not for an oversampling pair's boards, whose samples
+            # are interleaved as they are.
             lvds_rest = (8 * state.lvdstrigdelay[board_idx]
                          - 40 * state.downsamplefactor * lvds_coarse_words(state, board_idx))
             ext_offset = (state.toff[board_idx] + int(lvds_rest)) / state.downsamplefactor / factor
-            offset -= math.floor(ext_offset + 0.5)
+            whole = math.floor(ext_offset + 0.5)
+            offset -= whole
+            if not state.dooversample[board_idx]:
+                self.lvds_fraction[board_idx] = ((state.toff[board_idx] + lvds_rest) / state.downsamplefactor / factor
+                                                 - whole)
+                return int(offset)
+        self.lvds_fraction[board_idx] = 0.0
 
         return int(offset)
 
@@ -537,9 +549,11 @@ class DataProcessor:
         board takes that board's shift for this event (boards are processed self-triggering board first).
         The shift is worked out afresh for every event, from the plain time axis: an event without a crossing near the
         line, e.g. one the Auto mode forced, is drawn unshifted, not with the last event's shift.
+        An externally triggered board's axis also moves by the part of a sample of its LVDS trigger delay that moving
+        its samples by whole places leaves (see _calculate_downsample_offset), stabilizer or not.
           s.totdistcorr[b]: the shift on board b's time axis now, in the axis' units (a two-channel board's axis is
                             drawn doubled, so there it is half the shift in time)
-          s.distcorr[b]:    the shift in time this event (in the display's time units), or None
+          s.distcorr[b]:    the stabilizer's shift in time this event (in the display's time units), or None
         """
         s = self.state
         nchan = s.num_chan_per_board
@@ -550,7 +564,10 @@ class DataProcessor:
                 xy_data_array[board_idx * nchan + i][0] += s.totdistcorr[board_idx]
             s.totdistcorr[board_idx] = 0
         s.distcorr[board_idx] = None
+        # (later by the part of a sample: back by minus that, in the axis' units, a sample's place per sample)
+        lvds_shift = -self.lvds_fraction.get(board_idx, 0.0) * s.downsamplefactor / s.nsunits / s.samplerate
         if not s.trig_stabilizer_enabled:
+            self._shift_board_axis(board_idx, xy_data_array, lvds_shift)
             return
         axis_scale = 2 if s.dotwochannel[board_idx] else 1  # time per unit of this board's axis, in display units
 
@@ -588,9 +605,15 @@ class DataProcessor:
 
         if shift is not None:
             s.distcorr[board_idx] = shift
-            s.totdistcorr[board_idx] = shift / axis_scale
-            for i in range(nchan):
-                xy_data_array[board_idx * nchan + i][0] -= s.totdistcorr[board_idx]
+        self._shift_board_axis(board_idx, xy_data_array, (shift / axis_scale if shift is not None else 0) + lvds_shift)
+
+    def _shift_board_axis(self, board_idx, xy_data_array, shift):
+        """Moves a board's time axis back by shift (in the axis' units) from the plain one, as s.totdistcorr says."""
+        s = self.state
+        s.totdistcorr[board_idx] = shift
+        if shift:
+            for i in range(s.num_chan_per_board):
+                xy_data_array[board_idx * s.num_chan_per_board + i][0] -= shift
 
     @staticmethod
     def _calculate_duty_cycle(y_data, threshold):

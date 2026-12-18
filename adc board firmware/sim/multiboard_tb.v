@@ -5,8 +5,10 @@
 // does (calibrate the LVDS trigger delays from the phase detectors, then take events) and check where each board's data
 // put an edge that all boards see at the same time. Run with run_multiboard_tb.sh.
 //
-// The clocks: each board's ADC samples at fixed times (its clock as it would be without the LVDS phase steps, R below,
-// less a pipeline delay), and its c1 (the triggerer's clock, as at its registers) is R plus its phase steps. Board 0
+// The clocks: each board's c1 (the triggerer's clock, as at its registers) is R below plus its LVDS phase steps, and
+// the samples it gets at an edge of c1 are the ADC's from a pipeline delay before that edge, steps and all: a word is
+// the bits c0 caught before the edge of c1, and the LVDS phase calibration puts c0 in the middle of the ADC's bits,
+// wherever they are (see the software's lvds_sync), so the steps here stand for where the bits were. Board 0
 // runs on its own oscillator; each next board's R follows from the board before's c1 at its lvdsout_clk pin, the
 // cable, and its PLL (which puts c1 at the registers a fixed time after the lvdsin_clk pin), less the steps it makes
 // to undo the steps of the board before (the software's compensation), when those are on.
@@ -30,7 +32,6 @@ module mb_board #(parameter integer IDX = 0) (
   real d_out_trig = 5, d_out_trigb = 4, d_in_trig = 7, d_in_trigb = 7, d_pd_trig = 7, d_pdn_trig = 7, d_pd_trigb = 7,
        d_pdn_trigb = 7, d_start_trig = 1, d_start_trigb = 1;
   localparam integer LO = -1000, HI = 1000; // (as multiboard_tb's)
-  real step_ns = 0; // this board's own LVDS phase steps (c1 later than R by this)
   real pipe_ns = 100; // from a sample's time to the c1 edge after which it is in the triggerer
   initial begin
     if ($value$plusargs("d_out_trig=%f", d_out_trig)) ; if ($value$plusargs("d_out_trigb=%f", d_out_trigb)) ;
@@ -94,7 +95,7 @@ module mb_board #(parameter integer IDX = 0) (
   always @(trig.acqstate) if (multiboard_tb.verbose) $display("t=%0t: board %0d acqstate %0d", $time, IDX, trig.acqstate);
   real t0; // the time of the first sample of the samples the triggerer gets at the next c1 edge
   always @(negedge clklvds) begin
-    t0 = $realtime + 6.25 - step_ns - pipe_ns;
+    t0 = $realtime + 6.25 - pipe_ns;
     if (t0 + 39 * 0.3125 < multiboard_tb.edge_abs) begin
       lvds1bits = loword; lvds2bits = loword; lvds3bits = loword; lvds4bits = loword;
     end
@@ -221,7 +222,6 @@ module multiboard_tb;
       rgrid[i] = rgrid[i-1] + step[i-1] + d_out_clk + cab_clk[i-1] + d_clkin_c1 - (comp ? step[i-1] : 0.0);
     for (i = 0; i < NB; i = i + 1) $display("board %0d: R %f ns, c1 %f ns (mod 12.5)", i, rgrid[i],
                                              rgrid[i] + step[i] - 12.5 * $floor((rgrid[i] + step[i]) / 12.5));
-    b0.step_ns = step[0]; b1.step_ns = step[1]; b2.step_ns = step[2];
     // the clocks, from their phases (those of boards not used stay off; the phase detectors' run only from when the
     // boards are armed until the event is ready, see c3_on)
     fork

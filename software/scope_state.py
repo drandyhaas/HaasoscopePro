@@ -118,7 +118,9 @@ class ScopeState:
         self.lvds_calibration_cycles = 0  # Number of acquisition cycles for current board
         self.lvds_calibration_max_cycles = 50  # Maximum cycles to wait for stable measurement
         self.lvds_calibration_results = []  # Accumulated results for completed boards
-        self.lvds_calibration_sets = {}  # Saved calibrations per trigger-source board: {trigger_board: {board: delay, ...}}
+        # Saved calibrations per trigger-source board: {trigger_board: {board: delay, ...}}, the delays as if no board had
+        # LVDS phase steps (HardwareController._apply_lvds_delays adds what they are)
+        self.lvds_calibration_sets = {}
         self.lvds_calibration_trigger_board = None  # the trigger board of the calibration running
         # the LVDS trigger delay of each hop, from a board to its neighbour, in units of 2.5 ns: {(near, far): delay}
         # (see lvds_sync; a board's delay is the sum over the hops from the trigger board to it)

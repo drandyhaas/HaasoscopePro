@@ -11,6 +11,8 @@ Tests of the trigger stabilizers on synthetic traces: no hardware and no display
   units       the largest shift is distcorrtol * downsamplefactor ns whatever the display's time units
   disable     turning the stabilizer off puts the time axis back
   pulse       the pulse stabilizer aligns on the middle of a noisy edge, the same from event to event
+  lvdsfraction an externally triggered board's LVDS trigger delay is drawn to a part of a sample: the samples move
+              by whole places and its time axis by the rest, stabilizer or not (not for an oversampling pair)
   scpi        the trigger phase sent to SCPI clients is the shift the samples are drawn with
 
 Usage (from the software directory):
@@ -179,6 +181,43 @@ def test_pulse():
           f"mean {np.mean(levels):.1f}, std {np.std(levels):.1f} (edge from -500 to 500)")
 
 
+def test_lvds_fraction():
+    """An externally triggered board's LVDS trigger delay is made up to a part of a sample: whole places for its
+    samples, and the rest on its time axis, stabilizer or not; not for an oversampling pair, interleaved as it is."""
+    from data_processor import lvds_coarse_words
+    ok, detail = True, ""
+    for two, ds in ((False, 1), (True, 1), (False, 2)):
+        for d in (0.30, 0.33, 0.36, 5.07, -0.2):
+            for stab in (False, True):
+                sc = Scope(two=(False, two), downsamplefactor=ds)
+                s = sc.s
+                s.trig_stabilizer_enabled = stab
+                s.lvdstrigdelay[1], s.toff[1] = 0, 0
+                base = sc.dp._calculate_downsample_offset(0, 0, 1)  # (no delay)
+                s.lvdstrigdelay[1], s.toff[1] = d, 3
+                whole = base - sc.dp._calculate_downsample_offset(0, 0, 1)
+                frac = sc.dp.lvds_fraction[1]
+                factor = 2 if two else 1
+                want = (3 + 8 * d - 40 * ds * lvds_coarse_words(s, 1)) / ds / factor  # samples as stored
+                for b in (0, 1): sc.set_edge(b, 0.4 * sc.step if stab else None)
+                sc.stabilize()
+                stabilizer = s.distcorr[0] / sc.scale(1) if s.distcorr[0] is not None else 0.0
+                axis_ok = np.allclose(sc.xy[2][0], np.arange(NSAMP) * sc.step + frac * sc.step - stabilizer,
+                                      rtol=0, atol=1e-9)
+                good = abs(whole + frac - want) < 1e-9 and abs(frac) <= 1 and axis_ok and (not stab or s.distcorr[0])
+                if not good:
+                    ok, detail = False, f"two {two} ds {ds} delay {d} stabilizer {stab}: whole {whole}, part {frac}, want {want}"
+    sc = Scope()
+    s = sc.s
+    s.dooversample = [True, True]
+    s.lvdstrigdelay[1] = 0.33
+    sc.dp._calculate_downsample_offset(0, 0, 1)
+    s.trig_stabilizer_enabled = False
+    sc.stabilize()
+    ok &= sc.dp.lvds_fraction[1] == 0 and sc.axis_plain(1)
+    check("lvdsfraction: an external board's LVDS delay is drawn to a part of a sample", ok, detail)
+
+
 def test_scpi():
     from SCPIsocket import DataSocket
 
@@ -206,7 +245,7 @@ def test_scpi():
 
 if __name__ == "__main__":
     for t in (test_single, test_noedge, test_extboards, test_mixed, test_falling, test_units, test_disable,
-              test_pulse, test_scpi):
+              test_pulse, test_lvds_fraction, test_scpi):
         t()
     print(f"{sum(results)}/{len(results)} checks pass")
     sys.exit(0 if all(results) else 1)

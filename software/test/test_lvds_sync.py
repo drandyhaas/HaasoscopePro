@@ -11,12 +11,17 @@ Tests of the multi-board LVDS sync handling (lvds_sync, HardwareController) with
   calibrate    the per-hop calibration: readings must be new (counts one up), two in a row agree, a trigger arriving
                close to the clock edge is caught on the other edge and measured again, and the boards' delays are the
                sums of the hops' (also for another trigger board, from the hops already measured)
+  dither       each hop is measured with the phase detectors' clock (c3) at each of its positions: the average is
+               within an eighth of a tick of the truth, a position where a phase detector caught its start at another
+               edge is left out, and c3 goes back to where it belongs (also when a PLL reset stops the calibration)
+  phase steps  a board's delay follows its c1 phase steps and the trigger board's, once no sweep is going on
   tot          the externally triggered boards get the trigger board's time over threshold
 
 Usage (from the software directory):
     python test/test_lvds_sync.py
 """
 
+import math
 import os
 import sys
 
@@ -34,6 +39,9 @@ def check(name, ok, detail=""):
     print(f"{'PASS' if ok else 'FAIL'} {name}" + (f": {detail}" if detail else ""))
 
 
+C3_STEP_TICKS = lvds_sync.PLL_STEP_NS / lvds_sync.PD_TICK_NS  # a phase step of c3, in phase detector ticks
+
+
 class FakeBoard:
     """Replies to the commands the way a board does, as far as the clocks and the phase detectors go."""
 
@@ -42,17 +50,24 @@ class FakeBoard:
         self.external = idx > 0  # running off the clock of the board before
         self.clkbad1 = idx == 0  # (board 0 gets no clock from before)
         self.sent, self.pending = [], b""
-        self.pd = {12: [0, 0], 13: [0, 0]}  # ticks (on both edges), count
+        # per phase detector: the time it measures (ticks), its count, and which way a move of c3 later moves its
+        # measurement: -1 for a round trip, +1 for a time to catch and echo; measured to the nearest half tick
+        self.pd = {12: [0, 0, 0], 13: [0, 0, 0]}
+        self.c3_moved = 0  # the steps of c3 (counter 5) less those of c1 (counter 3), which do_phase steps it with
+        self.slip = {}  # {c3_moved: ticks}: where its phase detectors catch their start at another edge of c3
 
     def send(self, b):
         b = bytes(b)
         self.sent.append(b)
-        if b[0] == 6: return  # (a phase step: no reply)
+        if b[0] == 6:  # (a phase step: no reply)
+            if b[1] == 0 and b[2] in (3, 5): self.c3_moved += (1 if b[3] else -1) * (1 if b[2] == 5 else -1)
+            return
         reply = bytes(4)
         if b[0] == 2 and b[1] == 5:
             reply = bytes([0, 1 | 2 * self.external | 8 * self.clkbad1, 0, 0])
         elif b[0] == 2 and b[1] in (12, 13):
-            t, c = self.pd[b[1]]
+            t, c, sign = self.pd[b[1]]
+            t = math.floor(2 * (t + sign * self.c3_moved * C3_STEP_TICKS + self.slip.get(self.c3_moved, 0)) + 0.5) / 2
             v = int(t) | (int(t) & 3) << 12 | (c & 3) << 14
             if t != int(t): v = int(t + 0.5) | (int(t - 0.5) & 3) << 12 | (c & 3) << 14  # (the edges' counts differ)
             reply = bytes([v & 255, v >> 8, 0, 0])
@@ -60,6 +75,7 @@ class FakeBoard:
             self.external = not self.external
         elif b[0] == 5:
             self.external = False  # (a reset starts the PLL on the board's own oscillator)
+            self.c3_moved = 0
         self.pending += reply
 
     def recv(self, n):
@@ -67,7 +83,7 @@ class FakeBoard:
         return r
 
     def steps(self, counter):
-        """The net phase steps sent for a counter (0: all, 3: c1) since the list was cleared."""
+        """The net phase steps sent for a counter (0: all, 3: c1, 5: c3) since the list was cleared."""
         return sum(1 if b[3] else -1 for b in self.sent if b[0] == 6 and b[1] == 0 and b[2] == counter)
 
 
@@ -133,7 +149,8 @@ def test_clockcheck():
 
 
 def run_calibration(hc, state, boards, B, pd_values, max_events=60):
-    """Runs the calibration with trigger board B; pd_values(P, E, falling) gives (round trip, catch) ticks."""
+    """Runs the calibration with trigger board B; pd_values(P, E, falling) gives (round trip, catch) ticks (with c3
+    where it belongs)."""
     n = len(boards)
     state.doexttrig = [b != B for b in range(n)]
     ok, _ = hc.calibrate_lvds_delays()
@@ -144,8 +161,8 @@ def run_calibration(hc, state, boards, B, pd_values, max_events=60):
         fwd = E > B
         rt, catch = pd_values(P, E, state.lvds_falling[E][0 if fwd else 1])
         sp, se = (12, 13) if fwd else (13, 12)
-        boards[P].pd[sp] = [rt, boards[P].pd[sp][1] + 1]
-        boards[E].pd[se] = [catch, boards[E].pd[se][1] + 1]
+        boards[P].pd[sp] = [rt, boards[P].pd[sp][1] + 1, -1]
+        boards[E].pd[se] = [catch, boards[E].pd[se][1] + 1, 1]
         hc._lvds_calibration_step([True] * n)
         events += 1
     return events
@@ -167,9 +184,12 @@ def test_calibrate():
     h01, h12 = state.lvds_hops[(0, 1)], state.lvds_hops[(1, 2)]
     ok &= abs(state.lvdstrigdelay[1] - lvds_sync.board_delay([h01])) < 1e-9
     ok &= abs(state.lvdstrigdelay[2] - lvds_sync.board_delay([h01, h12])) < 1e-9
-    # each hop: the first reading has no count to compare with, then two agreeing ones; hop 1->2 again on the falling edge
-    ok &= events == 3 + 3 + 3
+    # each hop: the first reading has no count to compare with, then two agreeing ones, and one with c3 at each of its
+    # other positions; hop 1->2 again on the falling edge
+    others = len(lvds_sync.PD_DITHER_STEPS) - 1
+    ok &= events == (3 + others) + 3 + (3 + others)
     ok &= state.lvds_calibration_sets[0] == {1: state.lvdstrigdelay[1], 2: state.lvdstrigdelay[2]}
+    ok &= hc.pd_clock_moves == {} and all(b.c3_moved == 0 for b in boards)
     check("calibrate", ok, f"{events} events, hops {state.lvds_hops}, delays {state.lvdstrigdelay}")
 
     # stale readings (count not moving on) don't count
@@ -177,8 +197,8 @@ def test_calibrate():
     state2.doexttrig = [False, True]
     hc2.calibrate_lvds_delays()
     for _ in range(10):
-        boards2[0].pd[12] = [20, 1]
-        boards2[1].pd[13] = [8, 1]
+        boards2[0].pd[12] = [20, 1, -1]
+        boards2[1].pd[13] = [8, 1, 1]
         hc2._lvds_calibration_step([True, True])
     check("calibrate stale", state2.lvds_calibration_active and not state2.lvds_hops)
 
@@ -194,6 +214,82 @@ def test_calibrate():
     state.doexttrig = [True, True, False]
     ok &= not hc.restore_lvds_calibration(2)  # (needs hop 2->1, which neither calibration measured)
     check("calibrate restore from hops", ok)
+
+
+def test_dither():
+    """A hop measured with c3 at each of its positions: the phase detectors' half-tick steps averaged out."""
+    worst_avg = worst_one = 0
+    for i in range(24):
+        hc, state, boards = make(2)
+        rt, catch = 20.0 + i / 48, 7.6 + (i * 7 % 24) / 48  # (all over a half tick, independently)
+        run_calibration(hc, state, boards, 0, lambda P, E, falling: (rt, catch))
+        true = lvds_sync.hop_delay(rt, catch, True)
+        one = lvds_sync.hop_delay(math.floor(2 * rt + 0.5) / 2, math.floor(2 * catch + 0.5) / 2, True)
+        worst_avg = max(worst_avg, abs(state.lvds_hops[(0, 1)] - true))
+        worst_one = max(worst_one, abs(one - true))
+        if hc.pd_clock_moves or any(b.c3_moved for b in boards): worst_avg = 99
+    # (a reading is up to a quarter of a tick off, a hop up to half a tick, 0.25 units; averaged over the positions,
+    # evenly over a phase detector step, that over their number)
+    check("dither", worst_avg <= 0.25 / len(lvds_sync.PD_DITHER_STEPS) + 1e-9 and worst_one > 0.2,
+          f"worst error {worst_avg:.4f} units averaged, {worst_one:.4f} from the first position alone")
+
+    # a phase detector catching its start at another edge of c3: that position is left out
+    hc, state, boards = make(2)
+    boards[0].slip = {-6: -1.0}
+    run_calibration(hc, state, boards, 0, lambda P, E, falling: (20.2, 7.7))
+    q = lambda t: math.floor(2 * t + 0.5) / 2
+    moves = [m for m in lvds_sync.PD_DITHER_STEPS if m != -6]
+    rt = sum(q(20.2 - m * C3_STEP_TICKS) for m in moves) / len(moves)
+    catch = sum(q(7.7 + m * C3_STEP_TICKS) for m in moves) / len(moves)
+    ok = abs(state.lvds_hops[(0, 1)] - lvds_sync.hop_delay(rt, catch, True)) < 1e-9 and hc.lvds_dither_dropped
+    check("dither slip", ok, f"hop {state.lvds_hops[(0, 1)]:.4f}")
+
+    # a calibration stopped (by a PLL reset) with c3 moved: moved back on the boards not reset
+    hc, state, boards = make(3)
+    state.doexttrig = [False, True, True]
+    hc.calibrate_lvds_delays()
+    for i in range(3):
+        boards[0].pd[12] = [20.0, i, -1]
+        boards[1].pd[13] = [7.8, i, 1]
+        hc._lvds_calibration_step([True] * 3)
+    ok = hc.pd_clock_moves == {0: -6, 1: -6} and boards[0].c3_moved == -6 and boards[1].c3_moved == -6
+    hc.pllreset(1)
+    ok &= not state.lvds_calibration_active and hc.pd_clock_moves == {} and boards[0].c3_moved == 0
+    check("dither abort", ok, f"moves {hc.pd_clock_moves}, c3 {[b.c3_moved for b in boards]}")
+
+
+def test_phase_steps():
+    """A board's delay follows its c1 phase steps and the trigger board's (once no sweep is going on)."""
+    hc, state, boards = make(3)
+    run_calibration(hc, state, boards, 0, lambda P, E, falling: (20.0, 7.8))
+    d, saved = list(state.lvdstrigdelay), dict(state.lvds_calibration_sets[0])
+    step = lvds_sync.PLL_STEP_NS / lvds_sync.UNIT_NS
+    for b in boards: b.sent = []
+    for _ in range(12): hc.do_phase(1, 1, 1, 0, quiet=True)  # board 1 a bit (4 samples) later
+    ok = abs(state.lvdstrigdelay[1] - (d[1] + 12 * step)) < 1e-9 and abs(state.lvdstrigdelay[2] - d[2]) < 1e-9
+    ok &= any(c[0] == 8 for c in boards[1].sent) and any(c[0] == 8 for c in boards[2].sent)  # (sent to the boards)
+    hc.do_phase(0, 1, 0, 0, quiet=True)  # the trigger board a step earlier: the others a step later than it
+    ok &= abs(state.lvdstrigdelay[1] - (d[1] + 13 * step)) < 1e-9 and abs(state.lvdstrigdelay[2] - (d[2] + step)) < 1e-9
+    state.plljustreset[2] = 3  # (a sweep's steps: the delays follow when it's done)
+    hc.do_phase(2, 1, 1, 0, quiet=True)
+    ok &= abs(state.lvdstrigdelay[2] - (d[2] + step)) < 1e-9
+    state.plljustreset[2] = -10
+    hc.refresh_lvds_delays()
+    ok &= abs(state.lvdstrigdelay[2] - (d[2] + 2 * step)) < 1e-9
+    ok &= state.lvds_calibration_sets[0] == saved  # (kept as if no board had steps)
+    state.lvdstrigdelay = [0] * 3
+    ok &= hc.restore_lvds_calibration(0) and abs(state.lvdstrigdelay[1] - (d[1] + 13 * step)) < 1e-9
+    # about the same once calibrated again with the steps as they are: the round trip and the time to catch are longer
+    # by the far board's steps less the near board's (the far board catches and echoes later), as much as averaging
+    # c3's positions tells (each calibration within a 48th of a tick, per hop)
+    def pd(P, E, falling):
+        later = (state.phasecs[E][0][1] - state.phasecs[P][0][1]) * C3_STEP_TICKS
+        return 20.0 + later, 7.8 + later
+    run_calibration(hc, state, boards, 0, pd)
+    ok &= all(abs(state.lvds_calibration_sets[0][b] - saved[b])
+              <= 2 * 0.25 / len(lvds_sync.PD_DITHER_STEPS) * len(lvds_sync.hops(0, b)) + 1e-9
+              for b in (1, 2))
+    check("phase steps", ok, f"delays {d} -> {state.lvdstrigdelay}")
 
 
 def test_tot():
@@ -212,6 +308,8 @@ if __name__ == "__main__":
     test_chainreset()
     test_clockcheck()
     test_calibrate()
+    test_dither()
+    test_phase_steps()
     test_tot()
     print(f"{sum(results)} of {len(results)} passed")
     sys.exit(0 if all(results) else 1)
