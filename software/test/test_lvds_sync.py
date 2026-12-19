@@ -53,6 +53,7 @@ class FakeBoard:
         self.idx = idx
         self.external = idx > 0  # running off the clock of the board before
         self.clkbad1 = idx == 0  # (board 0 gets no clock from before)
+        self.sw = 0  # the PLL's clkswitch input: each switch command toggles it, and only its rising edge switches
         self.sent, self.pending = [], b""
         # per phase detector: the time it measures (ticks), its count, and which way a move of c3 later moves its
         # measurement: -1 for a round trip, +1 for a time to catch and echo; measured to the nearest half tick
@@ -68,7 +69,7 @@ class FakeBoard:
             return
         reply = bytes(4)
         if b[0] == 2 and b[1] == 5:
-            reply = bytes([0, 1 | 2 * self.external | 8 * self.clkbad1, 0, 0])
+            reply = bytes([1 - self.sw, 1 | 2 * self.external | 8 * self.clkbad1, 0, 0])  # (it starts with ~clkswitch)
         elif b[0] == 2 and b[1] in (12, 13):
             t, c, sign = self.pd[b[1]]
             t = math.floor(2 * (t + sign * self.c3_moved * C3_STEP_TICKS + self.slip.get(self.c3_moved, 0)) + 0.5) / 2
@@ -76,7 +77,8 @@ class FakeBoard:
             if t != int(t): v = int(t + 0.5) | (int(t - 0.5) & 3) << 12 | (c & 3) << 14  # (the edges' counts differ)
             reply = bytes([v & 255, v >> 8, 0, 0])
         elif b[0] == 7:
-            self.external = not self.external
+            self.sw ^= 1
+            if self.sw: self.external = not self.external
         elif b[0] == 5:
             self.external = False  # (a reset starts the PLL on the board's own oscillator)
             self.c3_moved = 0

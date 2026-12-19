@@ -181,6 +181,8 @@ class MainWindow(TemplateBaseClass):
                 title = "Board Setup Failed"
                 message = (f"Board Setup Failed.\n\n"
                            "Please check the USB power and connection and restart the application.")
+                if getattr(self.controller, "setup_failure", None):
+                    message = f"Board Setup Failed.\n\n{self.controller.setup_failure}"
                 self.handle_critical_error(title, message)
             # Firmware Version Check (only if setup passed)
             if self.setup_successful:

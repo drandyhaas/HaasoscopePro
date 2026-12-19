@@ -542,24 +542,58 @@ def clockused(usb, board: int, quiet: bool) -> int:
 
 def pll_status(usb):
     """The main PLL's status: dict(locked, external (running off the clock from the board before), clkbad0 (no
-    clock from its own oscillator), clkbad1 (no clock from the board before))."""
+    clock from its own oscillator), clkbad1 (no clock from the board before), active_external (the input it's on is
+    the clock from the board before, whether that clock is there or not), clkswitch (the level of its clkswitch input,
+    see release_clkswitch))."""
     usb.send(bytes([2, 5, 0, 0, 99, 99, 99, 99]))
     info = usb.recv(4)
     if len(info) < 4: return None
     bits = info[1]
     return dict(locked=bool(getbit(bits, 0)), external=bool(getbit(bits, 1)) and not getbit(bits, 3),
-                clkbad0=bool(getbit(bits, 2)), clkbad1=bool(getbit(bits, 3)))
+                clkbad0=bool(getbit(bits, 2)), clkbad1=bool(getbit(bits, 3)), active_external=bool(getbit(bits, 1)),
+                clkswitch=1 - (info[0] & 1))  # (the reply starts with its inverse)
+
+
+def waits_for_missing_clock(st) -> bool:
+    """True if the main PLL (status st from pll_status) is stuck on the clock from the board before, which isn't
+    arriving. Nothing the software sends brings it back from there (see release_clkswitch): only that clock coming
+    back, or a power cycle."""
+    return st is not None and st["active_external"] and st["clkbad1"] and not st["locked"]
+
+
+def release_clkswitch(usb):
+    """
+    Puts the main PLL's clkswitch input back to 0 if it is at 1. Each clock switch command (7) toggles that input, and
+    only its rising edge switches clocks, so this doesn't move the PLL.
+
+    Held at 1, it keeps the PLL on the clock it runs on even when that clock stops. On a board running off the clock
+    of the board before, when that board stops sending it (closed, reset or switched off, or the cable unplugged), the
+    PLL then waits for it, unlocked, and no command brings it back: clock switches don't move it, and a PLL reset
+    leaves it without any clock, and with it the command processor, so the board stops answering. Only that clock
+    coming back, or a power cycle, revives it. At 0 the PLL switches to its own oscillator by itself (what
+    HardwareController.check_clock_chain expects), and a PLL reset starts it on its own oscillator (what pllreset
+    expects). (Measured on a v1.10 board with firmware 33, 2026-12-19.)
+    """
+    if hasattr(usb, "socket_addr"): return  # (a dummy board: its status reply is laid out differently)
+    st = pll_status(usb)
+    if st is not None and st["clkswitch"] == 1:
+        usb.send(bytes([7, 0, 0, 0, 99, 99, 99, 99]))
+        usb.recv(4)
 
 
 def switchclock(usb, board: int, external: bool):
-    """Toggles the clock source and checks the new status."""
+    """Switches the main PLL to the clock from the board before (external) or to the board's own oscillator, and
+    checks the new status. Leaves the PLL's clkswitch input at 0 (see release_clkswitch)."""
+    def on_it():
+        st = pll_status(usb)  # (own: not on the external input, so not a PLL stuck there, see waits_for_missing_clock)
+        return st is not None and (st["external"] if external else not st["active_external"])
     for i in range(4):
-        # Ask for a clock switch
+        # Ask for a clock switch (each toggles clkswitch: every other one switches)
         usb.send(bytes([7, 0, 0, 0, 99, 99, 99, 99]))
         usb.recv(4)
-        if clockused(usb, board, quiet=True) == external:
-            return True # success
-    return False # failed to switch clock to desired source
+        if on_it(): break
+    release_clkswitch(usb)
+    return on_it()
 
 
 def setchanimpedance(usb, chan: int, onemeg: bool, doswap: bool):

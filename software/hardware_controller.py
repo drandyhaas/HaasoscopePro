@@ -70,6 +70,7 @@ class HardwareController:
 
     def setup_all_boards(self):
         success = True
+        self.setup_failure = None  # (a message saying why, for a failure the user can fix)
         for i, usb in enumerate(self.usbs):
             if not self.setup_connection(i, usb):
                 print(f"FATAL: Failed to set up board {i}!")
@@ -108,6 +109,18 @@ class HardwareController:
         if 32 <= ver < 1000000:
             ver_minor = version_minor(usb, False)
             self.state.firmwareversion_minor[board_idx] = ver_minor
+        if not self.state.using_usb3 and not isinstance(usb, UsbSocketAdapter):
+            st = pll_status(usb)
+            if waits_for_missing_clock(st):
+                # (Not a PLL reset: that would leave it without a clock, and it would stop answering, see
+                # release_clkswitch)
+                self.setup_failure = (f"Board {board_idx} ({usb.serial.decode(errors='replace')}) waits for the clock "
+                                      f"from the board before it in the sync chain, which isn't arriving: that board "
+                                      f"was closed or switched off, or the sync cable was unplugged. Start that board "
+                                      f"too (or plug its cable back in), or power-cycle this board to use it on its own.")
+                print(self.setup_failure)
+                return False
+            release_clkswitch(usb)  # (left at 1 by earlier software when it switched clocks)
         adf_ok = self.adfreset(board_idx)
         if not adf_ok:
             if not self.state.using_usb3: return False
