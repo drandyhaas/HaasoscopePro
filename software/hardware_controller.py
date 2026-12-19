@@ -8,6 +8,7 @@ from pyqtgraph.Qt import QtCore
 from utils import find_longest_zero_stretch, oldbytes, get_pwd
 from usbs import version
 from spi import spicommand, set_spi_mode
+from data_processor import lvds_coarse_words
 
 class HardwareControllerSignals(QtCore.QObject):
     critical_error_occurred = QtCore.pyqtSignal(str, str) # title, message
@@ -385,8 +386,8 @@ class HardwareController:
         state = self.state
         triggerpos = state.triggerpos + state.triggershift
         if state.doexttrig[board_idx]:
-            factor = 1 # 2 if state.dotwochannel[board_idx] else 1 # correct?
-            triggerpos += int(8 * state.lvdstrigdelay[board_idx] / 40 / state.downsamplefactor / factor)
+            # (whole words of 40 samples at the full rate in either channel mode; the software makes up the rest)
+            triggerpos += lvds_coarse_words(state, board_idx)
 
         delta2 = state.triggerdelta2[board_idx]
         if state.triggerdelta[board_idx] + delta2 >=128: delta2=128 # disable runt trigger if the runt threshold would be too high

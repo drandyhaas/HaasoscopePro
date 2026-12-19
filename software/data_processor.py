@@ -314,6 +314,27 @@ def trigger_threshold(state, board_idx):
     return (16 * (setting - 128) + 8) * 16 * state.yscale
 
 
+def lvds_coarse_words(state, board_idx):
+    """
+    The whole RAM words by which HardwareController.send_trigger_info moves an externally triggered board's trigger
+    position, to make up for the delay of the trigger reaching it over LVDS (lvdstrigdelay, in units of 8 samples at
+    the full rate, 2.5 ns). A word is a clock of samples, 40 samples at the full rate (times the downsample factor),
+    in either channel mode: in two-channel mode it holds 20 samples of each channel. The software makes up the rest
+    of the delay (DataProcessor._calculate_downsample_offset).
+    """
+    return int(8 * state.lvdstrigdelay[board_idx] / 40 / state.downsamplefactor)
+
+
+def interleaving_doubles_rate(state, board_idx):
+    """
+    Whether board_idx's oversampling pair is drawn interleaved at twice the sample rate. Only at the full rate: the
+    second board samples half a full-rate sample after the first, so when downsampling its samples are not half a
+    stored sample after the first board's, and the pair is drawn as the average of its two boards instead, at the
+    first board's rate (see PlotManager.update_plots).
+    """
+    return bool(state.dointerleaved[board_idx]) and state.downsamplefactor == 1
+
+
 # #############################################################################
 # DataProcessor Class
 # #############################################################################
@@ -443,15 +464,16 @@ class DataProcessor:
 
         if state.doexttrig[board_idx]:
             factor = 2 if state.dotwochannel[board_idx] else 1
-            offset -= int(state.toff[board_idx] / state.downsamplefactor / factor)
-
-            # Residual LVDS delay compensation (firmware does coarse correction in 40-sample chunks)
-            # Total correction needed (in full-rate ADC samples)
-            total_lvds_correction = 8 * state.lvdstrigdelay[board_idx] / state.downsamplefactor
-            # What firmware already applied (in full-rate ADC samples, accounting for quantization and two-channel mode)
-            fw_lvds_correction = 40 * factor * int(8 * state.lvdstrigdelay[board_idx] / 40 / state.downsamplefactor / factor)
-            # Software applies the fine residual (in per-channel samples for two-channel mode)
-            offset -= int((total_lvds_correction - fw_lvds_correction) / factor)
+            # The board's trigger time offset (toff, in samples at the full rate) and the part of its LVDS trigger delay
+            # (8 samples at the full rate per unit) that the firmware's whole words leave (lvds_coarse_words), in
+            # samples of the channel as stored: rounded once, to the nearest sample. (Each was rounded down before, so
+            # when downsampling the board sat up to two samples off. The firmware moves whole words in both channel
+            # modes: taking it as pairs of words in two-channel mode put such a board a word off when it moves an odd
+            # number.)
+            lvds_rest = (8 * state.lvdstrigdelay[board_idx]
+                         - 40 * state.downsamplefactor * lvds_coarse_words(state, board_idx))
+            ext_offset = (state.toff[board_idx] + int(lvds_rest)) / state.downsamplefactor / factor
+            offset -= math.floor(ext_offset + 0.5)
 
         return int(offset)
 
@@ -609,7 +631,7 @@ class DataProcessor:
         k = np.arange(n)
 
         uspersample = self.state.downsamplefactor / self.state.samplerate / 1000.
-        if self.state.dointerleaved[board_idx]:
+        if interleaving_doubles_rate(self.state, board_idx):
             uspersample /= 2
         elif self.state.dotwochannel[board_idx]:
             uspersample *= 2
@@ -687,7 +709,7 @@ class DataProcessor:
                 sampling_rate = (state.samplerate * 1e9) / state.downsamplefactor
                 if state.dotwochannel[board_index]: sampling_rate /= 2
                 # Account for interleaved mode - doubles the sample rate
-                if state.dointerleaved[board_index]: sampling_rate *= 2
+                if interleaving_doubles_rate(state, board_index): sampling_rate *= 2
                 # Account for resampling - if resampling is applied, it increases sample density and effective sampling rate
                 if state.doresamp[channel_index] > 1: sampling_rate *= state.doresamp[channel_index]
             found_freq = find_fundamental_frequency_scipy(y_data, sampling_rate)
