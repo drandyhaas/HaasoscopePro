@@ -50,9 +50,16 @@ module tb;
     end
   end
 
-  wire reloadflash;
-  command_processor #(.WATCHDOG_LIMIT(50000), .RX_TIMEOUT(2500), .FLASH_TIMEOUT(5000), .IDLE_LIMIT(32'd400000)) dut (
-    .rstn(1'b1), .clk(clk), .clk50(clk50),
+  // --- the remote update block (see ru_model.v): the factory image runs, started at power-up; no application image's
+  //     marker in the flash model (its bytes 0-3 are erased at the start), so the factory image keeps running
+  wire reloadflash, clk_over_4, flash_sector_erase, ru_read_param, ru_write_param, ru_busy;
+  wire [2:0] ru_param; wire [1:0] ru_read_source; wire [23:0] ru_data_in; wire [28:0] ru_data_out;
+  ru_model ru (.clock(clk_over_4), .reset(flash_reset), .param(ru_param), .read_param(ru_read_param),
+    .read_source(ru_read_source), .write_param(ru_write_param), .data_in(ru_data_in), .reconfig(reloadflash),
+    .busy(ru_busy), .data_out(ru_data_out));
+  command_processor #(.WATCHDOG_LIMIT(50000), .RX_TIMEOUT(2500), .FLASH_TIMEOUT(5000), .IDLE_LIMIT(32'd400000),
+                      .BOOT_WINDOW(40000), .BOOTSEL_TIMEOUT(20'd20000), .RU_TIMEOUT(20'd2000)) dut (
+    .rstn(1'b1), .clk(clk), .clk50(clk50), .clk_over_4(clk_over_4),
     .i_tready(i_tready), .i_tvalid(i_tvalid), .i_tdata(i_tdata),
     .o_tready(o_tready), .o_tvalid(o_tvalid), .o_tdata(o_tdata), .o_tkeep(o_tkeep), .o_tlast(o_tlast),
     .pllreset(pllreset), .clkswitch(clkswitch), .spirx(8'd0), .spitxready(1'b1), .spirxdv(1'b1), .lockinfo(4'd1),
@@ -60,6 +67,9 @@ module tb;
     .flash_addr(flash_addr), .flash_bulk_erase(flash_bulk_erase), .flash_datain(flash_datain), .flash_rden(flash_rden),
     .flash_read(flash_read), .flash_write(flash_write), .flash_reset(flash_reset), .flash_busy(flash_busy),
     .flash_data_valid(flash_data_valid), .flash_dataout(flash_dataout), .reloadflash(reloadflash),
+    .flash_sector_erase(flash_sector_erase), .ru_param(ru_param), .ru_read_param(ru_read_param),
+    .ru_read_source(ru_read_source), .ru_write_param(ru_write_param), .ru_data_in(ru_data_in), .ru_busy(ru_busy),
+    .ru_data_out(ru_data_out),
     .acqstate(8'd0), .eventcounter(32'd0), .ram_address_triggered(10'd0), .sample_triggered(20'd0),
     .downsamplemergingcounter_triggered(8'd0), .triggerphase(9'd0), .eventtime(32'd0), .phase_diff(16'd0),
     .phase_diff_b(16'd0), .sample1_triggered(20'd0), .sample2_triggered(20'd0), .sample3_triggered(20'd0),
@@ -126,7 +136,10 @@ module tb;
     $display("  (firmware version %0d)", ver);
 
     if (!$test$plusargs("onlylost")) begin
-    send8(16,0,0,5,8'hAB,100,101,102); reply(2000); check(got && r == 200, "flash write: reply 200");
+    // (the flash model has 256 bytes: addresses are taken modulo 256)
+    send8(16,0,0,5,8'hAB,100,101,102); reply(2000); check(got && r == 202, "flash write in the factory image's part: refused (202)");
+    cycles(200); check(mem[5] == 8'hFF, "  and nothing is written");
+    send8(16,8'h13,0,5,8'hAB,100,101,102); reply(2000); check(got && r == 200, "flash write in the application image's part: reply 200");
     cycles(200); check(mem[5] == 8'hAB, "  and the byte is written");
     send8(16,0,0,6,8'h11,100,101,103); reply(2000); check(got && r == 201, "garbled flash write (bad padding): reply 201");
     cycles(200); check(mem[6] == 8'hFF, "  and nothing is written");
@@ -262,7 +275,9 @@ module tb;
     check(flash_resets == fr0 + 1, "  flash controller reset with it");
     send8(2,0,0,0,0,0,0,0); reply(2000); check(got && r == ver, "  still answering");
 
-    send8(2,19,1,0,100,100,100,100); reply(2000); check(got && r == 999 && reloadflash, "reload with the software's padding: reloads (999)");
+    send8(2,19,1,0,100,100,100,100); reply(2000); check(got && r == 999, "reload with the software's padding: 999");
+    t0 = 0; while (!reloadflash && t0 < 5000) begin cycles(1); t0 = t0 + 1; end
+    cycles(100); check(reloadflash && ru.reconfigs == 1, "  and reloads");
 
     end
     $display("SUMMARY %0d passed, %0d failed", passes, fails);

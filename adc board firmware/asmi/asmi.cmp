@@ -12,6 +12,7 @@
 			rden          : in  std_logic                     := 'X';             -- rden
 			read          : in  std_logic                     := 'X';             -- read
 			reset         : in  std_logic                     := 'X';             -- reset
+			sector_erase  : in  std_logic                     := 'X';             -- sector_erase
 			write         : in  std_logic                     := 'X'              -- write
 		);
 	end component asmi;

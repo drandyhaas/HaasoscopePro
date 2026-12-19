@@ -15,6 +15,7 @@ mkdir ../../HaasoscopePro_Linux
 mkdir "../../HaasoscopePro_Linux/adc board firmware"
 mkdir "../../HaasoscopePro_Linux/adc board firmware/output_files"
 cp "../adc board firmware/output_files/coincidence_auto.rpd" "../../HaasoscopePro_Linux/adc board firmware/output_files/"
+cp "../adc board firmware/output_files/coincidence_compressed_auto.rpd" "../../HaasoscopePro_Linux/adc board firmware/output_files/"
 cp "../adc board firmware/blaster.rules" "../../HaasoscopePro_Linux/adc board firmware/"
 
 mv dist/HaasoscopeProQt ../../HaasoscopePro_Linux/Linux_HaasoscopeProQt

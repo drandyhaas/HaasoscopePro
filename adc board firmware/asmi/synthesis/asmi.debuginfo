@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<EnsembleReport name="asmi" kind="system" version="24.1" fabric="QSYS">
- <!-- Format version 24.1 1077 (Future versions may contain additional information.) -->
- <!-- 2025.04.04.14:36:17 -->
+<EnsembleReport name="asmi" kind="system" version="23.1" fabric="QSYS">
+ <!-- Format version 23.1 993 (Future versions may contain additional information.) -->
+ <!-- 2026.12.17.04:42:02 -->
  <!-- A collection of modules and connections -->
  <parameter name="clockCrossingAdapter">
   <type>com.altera.sopcmodel.ensemble.EClockAdapter</type>
@@ -53,7 +53,7 @@
  </parameter>
  <parameter name="generationId">
   <type>int</type>
-  <value>1743791777</value>
+  <value>1797500520</value>
   <derived>false</derived>
   <enabled>true</enabled>
   <visible>true</visible>
@@ -150,7 +150,7 @@
  <module
    name="asmi_parallel_0"
    kind="altera_asmi_parallel"
-   version="24.1"
+   version="23.1"
    path="asmi_parallel_0">
   <!-- Describes a single module. Module parameters are
 the requested settings for a module instance. -->
@@ -310,7 +310,7 @@ the requested settings for a module instance. -->
   </parameter>
   <parameter name="gui_sector_erase">
    <type>boolean</type>
-   <value>false</value>
+   <value>true</value>
    <derived>false</derived>
    <enabled>true</enabled>
    <visible>true</visible>
@@ -446,7 +446,7 @@ the requested settings for a module instance. -->
   </parameter>
   <parameter name="PORT_SECTOR_ERASE">
    <type>java.lang.String</type>
-   <value>PORT_UNUSED</value>
+   <value>PORT_USED</value>
    <derived>true</derived>
    <enabled>true</enabled>
    <visible>false</visible>
@@ -540,7 +540,7 @@ the requested settings for a module instance. -->
    <visible>true</visible>
    <valid>true</valid>
   </parameter>
-  <interface name="clkin" kind="clock_sink" version="24.1">
+  <interface name="clkin" kind="clock_sink" version="23.1">
    <!-- The connection points exposed by a module instance for the
 particular module parameters. Connection points and their
 parameters are a RESULT of the module parameters. -->
@@ -585,7 +585,7 @@ parameters are a RESULT of the module parameters. -->
     <role>clk</role>
    </port>
   </interface>
-  <interface name="read" kind="conduit_end" version="24.1">
+  <interface name="read" kind="conduit_end" version="23.1">
    <!-- The connection points exposed by a module instance for the
 particular module parameters. Connection points and their
 parameters are a RESULT of the module parameters. -->
@@ -630,7 +630,7 @@ parameters are a RESULT of the module parameters. -->
     <role>read</role>
    </port>
   </interface>
-  <interface name="rden" kind="conduit_end" version="24.1">
+  <interface name="rden" kind="conduit_end" version="23.1">
    <!-- The connection points exposed by a module instance for the
 particular module parameters. Connection points and their
 parameters are a RESULT of the module parameters. -->
@@ -675,7 +675,7 @@ parameters are a RESULT of the module parameters. -->
     <role>rden</role>
    </port>
   </interface>
-  <interface name="addr" kind="conduit_end" version="24.1">
+  <interface name="addr" kind="conduit_end" version="23.1">
    <!-- The connection points exposed by a module instance for the
 particular module parameters. Connection points and their
 parameters are a RESULT of the module parameters. -->
@@ -720,7 +720,7 @@ parameters are a RESULT of the module parameters. -->
     <role>addr</role>
    </port>
   </interface>
-  <interface name="write" kind="conduit_end" version="24.1">
+  <interface name="write" kind="conduit_end" version="23.1">
    <!-- The connection points exposed by a module instance for the
 particular module parameters. Connection points and their
 parameters are a RESULT of the module parameters. -->
@@ -765,7 +765,7 @@ parameters are a RESULT of the module parameters. -->
     <role>write</role>
    </port>
   </interface>
-  <interface name="datain" kind="conduit_end" version="24.1">
+  <interface name="datain" kind="conduit_end" version="23.1">
    <!-- The connection points exposed by a module instance for the
 particular module parameters. Connection points and their
 parameters are a RESULT of the module parameters. -->
@@ -810,7 +810,52 @@ parameters are a RESULT of the module parameters. -->
     <role>datain</role>
    </port>
   </interface>
-  <interface name="bulk_erase" kind="conduit_end" version="24.1">
+  <interface name="sector_erase" kind="conduit_end" version="23.1">
+   <!-- The connection points exposed by a module instance for the
+particular module parameters. Connection points and their
+parameters are a RESULT of the module parameters. -->
+   <parameter name="associatedClock">
+    <type>java.lang.String</type>
+    <value></value>
+    <derived>false</derived>
+    <enabled>true</enabled>
+    <visible>true</visible>
+    <valid>true</valid>
+   </parameter>
+   <parameter name="associatedReset">
+    <type>java.lang.String</type>
+    <value></value>
+    <derived>false</derived>
+    <enabled>true</enabled>
+    <visible>true</visible>
+    <valid>true</valid>
+   </parameter>
+   <parameter name="deviceFamily">
+    <type>java.lang.String</type>
+    <value>UNKNOWN</value>
+    <derived>false</derived>
+    <enabled>true</enabled>
+    <visible>true</visible>
+    <valid>true</valid>
+   </parameter>
+   <parameter name="generateLegacySim">
+    <type>boolean</type>
+    <value>false</value>
+    <derived>false</derived>
+    <enabled>true</enabled>
+    <visible>true</visible>
+    <valid>true</valid>
+   </parameter>
+   <type>conduit</type>
+   <isStart>false</isStart>
+   <port>
+    <name>sector_erase</name>
+    <direction>Input</direction>
+    <width>1</width>
+    <role>sector_erase</role>
+   </port>
+  </interface>
+  <interface name="bulk_erase" kind="conduit_end" version="23.1">
    <!-- The connection points exposed by a module instance for the
 particular module parameters. Connection points and their
 parameters are a RESULT of the module parameters. -->
@@ -855,7 +900,7 @@ parameters are a RESULT of the module parameters. -->
     <role>bulk_erase</role>
    </port>
   </interface>
-  <interface name="reset" kind="reset_sink" version="24.1">
+  <interface name="reset" kind="reset_sink" version="23.1">
    <!-- The connection points exposed by a module instance for the
 particular module parameters. Connection points and their
 parameters are a RESULT of the module parameters. -->
@@ -900,7 +945,7 @@ parameters are a RESULT of the module parameters. -->
     <role>reset</role>
    </port>
   </interface>
-  <interface name="dataout" kind="conduit_end" version="24.1">
+  <interface name="dataout" kind="conduit_end" version="23.1">
    <!-- The connection points exposed by a module instance for the
 particular module parameters. Connection points and their
 parameters are a RESULT of the module parameters. -->
@@ -949,7 +994,7 @@ parameters are a RESULT of the module parameters. -->
     <role>dataout</role>
    </port>
   </interface>
-  <interface name="busy" kind="conduit_end" version="24.1">
+  <interface name="busy" kind="conduit_end" version="23.1">
    <!-- The connection points exposed by a module instance for the
 particular module parameters. Connection points and their
 parameters are a RESULT of the module parameters. -->
@@ -998,7 +1043,7 @@ parameters are a RESULT of the module parameters. -->
     <role>busy</role>
    </port>
   </interface>
-  <interface name="data_valid" kind="conduit_end" version="24.1">
+  <interface name="data_valid" kind="conduit_end" version="23.1">
    <!-- The connection points exposed by a module instance for the
 particular module parameters. Connection points and their
 parameters are a RESULT of the module parameters. -->
@@ -1047,7 +1092,7 @@ parameters are a RESULT of the module parameters. -->
     <role>data_valid</role>
    </port>
   </interface>
-  <interface name="illegal_write" kind="conduit_end" version="24.1">
+  <interface name="illegal_write" kind="conduit_end" version="23.1">
    <!-- The connection points exposed by a module instance for the
 particular module parameters. Connection points and their
 parameters are a RESULT of the module parameters. -->
@@ -1096,7 +1141,7 @@ parameters are a RESULT of the module parameters. -->
     <role>illegal_write</role>
    </port>
   </interface>
-  <interface name="illegal_erase" kind="conduit_end" version="24.1">
+  <interface name="illegal_erase" kind="conduit_end" version="23.1">
    <!-- The connection points exposed by a module instance for the
 particular module parameters. Connection points and their
 parameters are a RESULT of the module parameters. -->
@@ -1152,7 +1197,7 @@ parameters are a RESULT of the module parameters. -->
   <type>com.altera.entityinterfaces.IElementClass</type>
   <subtype>com.altera.entityinterfaces.IModule</subtype>
   <displayName>ASMI Parallel Intel FPGA IP</displayName>
-  <version>24.1</version>
+  <version>23.1</version>
  </plugin>
  <plugin>
   <instanceCount>1</instanceCount>
@@ -1160,15 +1205,15 @@ parameters are a RESULT of the module parameters. -->
   <type>com.altera.entityinterfaces.IElementClass</type>
   <subtype>com.altera.entityinterfaces.IMutableConnectionPoint</subtype>
   <displayName>Clock Input</displayName>
-  <version>24.1</version>
+  <version>23.1</version>
  </plugin>
  <plugin>
-  <instanceCount>11</instanceCount>
+  <instanceCount>12</instanceCount>
   <name>conduit_end</name>
   <type>com.altera.entityinterfaces.IElementClass</type>
   <subtype>com.altera.entityinterfaces.IMutableConnectionPoint</subtype>
   <displayName>Conduit</displayName>
-  <version>24.1</version>
+  <version>23.1</version>
  </plugin>
  <plugin>
   <instanceCount>1</instanceCount>
@@ -1176,8 +1221,8 @@ parameters are a RESULT of the module parameters. -->
   <type>com.altera.entityinterfaces.IElementClass</type>
   <subtype>com.altera.entityinterfaces.IMutableConnectionPoint</subtype>
   <displayName>Reset Input</displayName>
-  <version>24.1</version>
+  <version>23.1</version>
  </plugin>
- <reportVersion>24.1 1077</reportVersion>
- <uniqueIdentifier>A318CD2FFC12000001960216E6BC</uniqueIdentifier>
+ <reportVersion>23.1 993</reportVersion>
+ <uniqueIdentifier>0A0027000007000001A283614BFA</uniqueIdentifier>
 </EnsembleReport>
