@@ -35,9 +35,11 @@ class HardwareController:
         self.phasenbad_data = [[0] * 12 for _ in range(self.num_board)]  # data words with bit errors, per sweep step
         self.sweep_after_reset = [True] * self.num_board  # the current sweep follows a PLL reset
         self.sweep_skip_event = [False] * self.num_board  # don't use the next event for the sweep
+        self.drawing_before_sweep = True  # whether drawing was on before the sweeps (restored when all are done)
         self.board_temps = [None] * self.num_board  # latest temperature read by update_fan
         self.cal_temps = [None] * self.num_board  # temperature at the last calibration
         self.recenter_temp_step = 3.0  # re-center the LVDS phase when the temperature has changed this much (C)
+        self.lvds_measured_boards = []  # boards whose trigger delay the current LVDS delay calibration has measured
 
     def setup_all_boards(self):
         success = True
@@ -176,7 +178,11 @@ class HardwareController:
         """
         usb = self.usbs[board_idx]
         s = self.state
-        if all(x == -10 for x in s.plljustreset): s.depth_before_pllreset = s.expect_samples  # make sure we're the first board doing pllreset
+        if all(x == -10 for x in s.plljustreset):  # make sure we're the first board doing pllreset
+            s.depth_before_pllreset = s.expect_samples
+            # (and restore drawing as it was, not just turn it on: it can be off for the Drawing menu item, or an
+            # autocalibration)
+            self.drawing_before_sweep = s.dodrawing
         s.plljustresetdir[board_idx] = 1
         s.phasenbad[board_idx] = [0] * 12
         self.phasenbad_data[board_idx] = [0] * 12
@@ -326,7 +332,7 @@ class HardwareController:
 
             # Only re-enable drawing if no other board is still calibrating.
             if all_calibrations_finished:
-                s.dodrawing = True
+                s.dodrawing = self.drawing_before_sweep
 
                 # Show trigger lines and arrows now that calibration is complete
                 main_window.plot_manager.show_trigger_lines()
@@ -616,8 +622,8 @@ class HardwareController:
                     error_msg = f"Board {echoboard}: Calibration timed out after {state.lvds_calibration_max_cycles} cycles"
                     print(f"  FAILED: {error_msg}")
                     state.lvds_calibration_results.append(error_msg)
-                    state.doexttrigecho[echoboard] = False
-                    self._finish_lvds_calibration()
+                    state.doexttrigecho[echoboard] = False  # (it keeps its delay from before)
+                    self._next_lvds_calibration_board()
                     return True  # Skip normal echo processing after timeout (the event itself is fine)
 
             # Get the trigger delay measurement from firmware
@@ -653,19 +659,8 @@ class HardwareController:
                         result_str = f"Board {echoboard}: {lvdstrigdelay:.2f} cycles ({direction})"
                         state.lvds_calibration_results.append(result_str)
                         print(f"  OK: Board {echoboard} calibrated: {lvdstrigdelay:.2f} LVDS cycles ({direction})")
-
-                        # Move to next board
-                        state.lvds_calibration_current_idx += 1
-                        if state.lvds_calibration_current_idx < len(state.lvds_calibration_boards):
-                            # Start calibrating next board
-                            next_board = state.lvds_calibration_boards[state.lvds_calibration_current_idx]
-                            state.doexttrigecho[next_board] = True
-                            state.lastlvdstrigdelay[next_board] = -999
-                            state.lvds_calibration_cycles = 0
-                            #print(f"Calibrating Board {next_board}...")
-                        else:
-                            # All boards calibrated - finish up
-                            self._finish_lvds_calibration()
+                        self.lvds_measured_boards.append(echoboard)
+                        self._next_lvds_calibration_board()
 
                 state.lastlvdstrigdelay[echoboard] = lvdstrigdelay
             else:
@@ -790,6 +785,7 @@ class HardwareController:
         state.lvds_calibration_current_idx = 0
         state.lvds_calibration_cycles = 0
         state.lvds_calibration_results = []
+        self.lvds_measured_boards = []
 
         # Enable echo mode for the first board
         first_board = state.lvds_calibration_boards[0]
@@ -799,10 +795,25 @@ class HardwareController:
 
         return (True, "Calibration started...")
 
+    def _next_lvds_calibration_board(self):
+        """Moves the LVDS delay calibration on to its next board (after one was measured or timed out), or finishes."""
+        state = self.state
+        state.lvds_calibration_current_idx += 1
+        if state.lvds_calibration_current_idx < len(state.lvds_calibration_boards):
+            # Start calibrating next board
+            next_board = state.lvds_calibration_boards[state.lvds_calibration_current_idx]
+            state.doexttrigecho[next_board] = True
+            state.lastlvdstrigdelay[next_board] = -999
+            state.lvds_calibration_cycles = 0
+            #print(f"Calibrating Board {next_board}...")
+        else:
+            # All boards done - finish up
+            self._finish_lvds_calibration()
+
     def _finish_lvds_calibration(self):
         """
         Finalize LVDS calibration and print results.
-        Called from _get_predata() when all boards have been calibrated.
+        Called from _get_predata() when all boards have been calibrated (or timed out).
         """
         state = self.state
         state.lvds_calibration_active = False
@@ -812,11 +823,13 @@ class HardwareController:
         # for result in state.lvds_calibration_results:
         #     print(f"  {result}")
 
-        #print("Applying board offset correction...")
-        for board in range(self.num_board):
-            if state.doexttrig[board]:
-                state.lvdstrigdelay[board] -= 16 / 2.5
-                #print(f"  Board {board}: adjusted delay = {state.lvdstrigdelay[board]:.2f} cycles")
+        # Apply the board offset correction to the delays just measured. (Only to those: a board that timed out keeps
+        # its delay from before, which already has it.)
+        for board in self.lvds_measured_boards:
+            state.lvdstrigdelay[board] -= 16 / 2.5
+            #print(f"  Board {board}: adjusted delay = {state.lvdstrigdelay[board]:.2f} cycles")
+        if not self.lvds_measured_boards:
+            return  # nothing new: keep any saved calibration as it was
 
         # Save this calibration set for the current trigger source board
         trigger_board = [i for i in range(self.num_board) if not state.doexttrig[i]][0]

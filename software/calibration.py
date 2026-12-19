@@ -23,6 +23,7 @@ class AutocalibrationCollector:
         self.sample_spacing = 1.0
         self.TAD_PER_HALF_SAMPLE = 1.0 # to change unit from TAD to time (ns)
         self.was_drawing = None
+        self.pending = []  # even boards of the pairs to calibrate next (asked for while this one runs)
 
     def collect_event_data(self):
         """Called by update_plot_loop to collect data from the current event."""
@@ -143,13 +144,26 @@ def autocalibration(main_window, num_events=100, board=None):
         s.triggerautocalibration[board] = False  # (don't retry every event)
         return
 
+    running = getattr(main_window, 'autocalib_collector', None)
+    if running is not None:
+        # One at a time: they share the event loop and the drawing setting (which the second would remember as off).
+        # Start this one when the running one is done (MainWindow.end_autocalibration).
+        if board != running.board and board not in running.pending:
+            print(f"Autocalibration of boards {board} and {board + 1} will start when that of boards {running.board} "
+                  f"and {running.board + 1} is done")
+            running.pending.append(board)
+        return
+
     print(f"Starting autocalibration: averaging over {num_events} events...")
     # Create a collector and register it with the main window
     main_window.autocalib_collector = AutocalibrationCollector(main_window, num_events, board)
 
 
 def do_meanrms_calibration(main_window, doprint=False):
-    """Calculates and applies DC offset and amplitude (RMS) corrections between two boards."""
+    """
+    Calculates and applies DC offset and amplitude (RMS) corrections between the two boards of each oversampling pair.
+    They are kept in the slot of the pair's even board, which DataProcessor applies to the pair's odd board.
+    """
     s = main_window.state
 
     for board_idx in range(s.num_board):
@@ -175,7 +189,7 @@ def do_meanrms_calibration(main_window, doprint=False):
 
             if len(yc1) < 10 or len(yc2) < 10:
                 #print("Mean/RMS calibration failed: not enough data in window.")
-                return
+                continue  # (the other pairs may still have data in it)
 
             # Calculate mean and standard deviation for each channel
             mean_primary = np.mean(yc1)
@@ -192,7 +206,7 @@ def do_meanrms_calibration(main_window, doprint=False):
             #print("mean_primary, mean_secondary:",mean_primary,mean_secondary)
             # Apply damping (only 10% of correction) to prevent oscillation with high-frequency signals
             damping_factor = 0.1
-            s.extrigboardmeancorrection[s.activeboard] += damping_factor * max(min(mean_cor,1),-1) # cap the correction just in case
+            s.extrigboardmeancorrection[board_idx] += damping_factor * max(min(mean_cor,1),-1) # cap the correction just in case
 
             # The correction to MULTIPLY the secondary data by is (primary / secondary)
             #print("std_primary, std_secondary:",std_primary,std_secondary)
@@ -200,9 +214,9 @@ def do_meanrms_calibration(main_window, doprint=False):
                 std_corr = std_primary / std_secondary
                 # Apply geometric damping for multiplicative correction
                 std_corr_damped = std_corr ** damping_factor  # Interpolate between 1.0 and std_corr
-                s.extrigboardstdcorrection[s.activeboard] *= max(min(std_corr_damped,1.2),0.83) #  cap the correction just in case
+                s.extrigboardstdcorrection[board_idx] *= max(min(std_corr_damped,1.2),0.83) #  cap the correction just in case
 
             if doprint:
-                print(f"Updated corrections to be applied to board {s.activeboard + 1}: "
-                      f"Mean+={s.extrigboardmeancorrection[s.activeboard]:.4f}, "
-                      f"Std*={s.extrigboardstdcorrection[s.activeboard]:.4f}")
+                print(f"Updated corrections to be applied to board {board_idx + 1}: "
+                      f"Mean+={s.extrigboardmeancorrection[board_idx]:.4f}, "
+                      f"Std*={s.extrigboardstdcorrection[board_idx]:.4f}")

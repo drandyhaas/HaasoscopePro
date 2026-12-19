@@ -357,9 +357,10 @@ class CursorManager:
         except:
             center_x = (self.state.min_x + self.state.max_x) / 2.0
 
-        # Convert center position to nanoseconds
-        center_x += self.state.downsamplefactor * 40.0 / self.state.samplerate / self.state.downsamplezoom # correct for center offset
+        # Convert center position to nanoseconds, correcting for the center offset (the default trigger position is one
+        # 40-sample block right of the center; the correction is in ns, and center_x in the display's time units)
         center_x_ns = center_x * self.state.nsunits
+        center_x_ns += self.state.downsamplefactor * 40.0 / self.state.samplerate / self.state.downsamplezoom
 
         # Calculate times relative to view center
         trigger_time_rel_ns = trigger_time_ns - center_x_ns
@@ -372,9 +373,9 @@ class CursorManager:
         trig_time_rel_val, trig_time_rel_unit = format_period(abs(trigger_time_rel_ns), "s", False)
         trig_delay_time_rel_val, trig_delay_time_rel_unit = format_period(abs(trigger_time_with_delay_rel_ns), "s", False)
 
-        # Format relative times with explicit + or - sign
-        trig_time_rel_sign = "+" if trigger_time_rel_ns >= 0 else "-"
-        trig_delay_time_rel_sign = "+" if trigger_time_with_delay_rel_ns >= 0 else "-"
+        # Format relative times with explicit + or - sign (+ when it shows as 0.00: rounding errors can leave it below 0)
+        trig_time_rel_sign = "-" if trigger_time_rel_ns < 0 and round(trig_time_rel_val, 2) != 0 else "+"
+        trig_delay_time_rel_sign = "-" if trigger_time_with_delay_rel_ns < 0 and round(trig_delay_time_rel_val, 2) != 0 else "+"
 
         # Format the text with multiple lines
         info_lines = [
