@@ -592,6 +592,31 @@ class DataProcessor:
             for i in range(nchan):
                 xy_data_array[board_idx * nchan + i][0] -= s.totdistcorr[board_idx]
 
+    @staticmethod
+    def _calculate_duty_cycle(y_data, threshold):
+        """The percentage of the time y_data is above threshold, over its whole periods: from its first crossing of
+        threshold going up to its last one (or, with fewer than two of those, going down), the crossings counted with
+        hysteresis (see level_crossings). (Counting the samples above threshold in the whole record would also count
+        the part of a period at its end, which may be mostly high or mostly low.) With no whole period, the fraction of
+        the samples above threshold."""
+        y = np.asarray(y_data, dtype=float)
+        if y.size == 0:
+            return 0.0
+        hyst = crossing_hysteresis(y, threshold)
+        if hyst > 0:
+            up = level_crossings(y, threshold, hyst, rising=True)
+            down = level_crossings(y, threshold, hyst, rising=False)
+            for ends in (up, down):
+                if len(ends) < 2:
+                    continue
+                first, last = ends[0], ends[-1]
+                high = 0.0  # from each crossing going up to the next one going down, between the first and last ends
+                for r in up[(up >= first) & (up < last)]:
+                    later = down[down > r]
+                    high += min(later[0] if later.size else last, last) - r
+                return float(100 * high / (last - first))
+        return float(100 * np.sum(y > threshold) / y.size)
+
     def _calculate_pulse_width(self, x_data, y_data, vline, threshold):
         """Calculate the width of the pulse nearest to the trigger point (vline): the time from the threshold crossing
         nearest it to the next one (or the previous one, if there is no next one). The crossings are counted with
@@ -752,9 +777,7 @@ class DataProcessor:
 
         # Calculate duty cycle (percentage of time signal is above 50% threshold)
         threshold = (y_min + y_max) / 2
-        above_threshold = np.sum(y_data > threshold)
-        duty_cycle = (above_threshold / len(y_data)) * 100 if len(y_data) > 0 else 0
-        measurements["Duty cycle"] = duty_cycle
+        measurements["Duty cycle"] = self._calculate_duty_cycle(y_data, threshold)
 
         # Calculate pulse width (width of pulse nearest to trigger point)
         pulse_width = self._calculate_pulse_width(x_data, y_data, vline, threshold)
@@ -879,9 +902,75 @@ class DataProcessor:
             return None
         return best_x_fit, best_y_fit
 
+    @staticmethod
+    def _edge_span(xc, yc, vline, level, rising):
+        """Finds the edge nearest vline where yc crosses `level` going up (or down if not rising, or either way if rising
+        is None), the crossings counted with hysteresis (see level_crossings) so noise on an edge makes one crossing.
+        Returns (start, end, crossing, rising): the samples [start:end] from halfway to the crossing before it to
+        halfway to the one after it (going either way), which take in no other edge, the crossing's (fractional)
+        sample position, and its direction; or None if yc doesn't cross `level`."""
+        hyst = crossing_hysteresis(yc, level)
+        if not hyst > 0:
+            return None
+        up = level_crossings(yc, level, hyst, rising=True)
+        down = level_crossings(yc, level, hyst, rising=False)
+        found = ([(c, True) for c in up] if rising is None or rising else []) + \
+                ([(c, False) for c in down] if rising is None or not rising else [])
+        if not found:
+            return None
+        times = np.interp([c for c, _ in found], np.arange(len(xc)), xc)
+        crossing, rising = found[int(np.argmin(np.abs(times - vline)))]
+        others = np.concatenate((up, down))
+        before, after = others[others < crossing], others[others > crossing]
+        start = int(np.ceil((before.max() + crossing) / 2)) if before.size else 0
+        end = int(np.floor((crossing + after.min()) / 2)) + 1 if after.size else len(xc)
+        return start, end, crossing, rising
+
+    @staticmethod
+    def _fast_edge(xs, ys, crossing, rising, y_20_threshold, y_80_threshold):
+        """For an edge with fewer than 3 samples between 20% and 80%, too few to fit a line to: the line through where
+        it passes 20% and 80%, each interpolated between the samples on either side of it, from the last sample at or
+        below 20% before the edge's crossing at sample position `crossing` to the first one at or above 80% after it
+        (for a falling edge, the other way round). Returns (slope, intercept, slope_err), or None if the edge doesn't
+        go from 20% to 80% in ys. The error comes from the noise and from the edge's shape between so few samples being
+        unknown: half a sample spacing in its time (where the samples fall on the edge moves the result that much)."""
+        sign = 1.0 if rising else -1.0
+        u = sign * np.asarray(ys, dtype=float)  # (a falling edge is a rising one of -ys)
+        lo, hi = (y_20_threshold, y_80_threshold) if rising else (-y_80_threshold, -y_20_threshold)
+        n = len(u)
+        if n < 2:
+            return None
+        i = min(max(int(np.floor(crossing)), 0), n - 2)
+        a = i
+        while a >= 0 and not u[a] <= lo:
+            a -= 1
+        b = i + 1
+        while b < n and not u[b] >= hi:
+            b += 1
+        if a < 0 or b >= n:
+            return None
+
+        def passes(j, level):  # where u passes `level` between samples j and j+1, and its slope there
+            step = u[j + 1] - u[j]
+            frac = min(max((level - u[j]) / step, 0.0), 1.0) if step > 0 else 0.5
+            return xs[j] + frac * (xs[j + 1] - xs[j]), step / (xs[j + 1] - xs[j])
+        t_lo, slope_lo = passes(a, lo)
+        t_hi, slope_hi = passes(b - 1, hi)
+        if not (t_hi > t_lo and slope_lo > 0 and slope_hi > 0):
+            return None
+        slope = (hi - lo) / (t_hi - t_lo)
+        intercept = lo - slope * t_lo
+        finite = u[np.isfinite(u)]
+        noise = np.median(np.abs(np.diff(finite, 2))) / 0.6745 / np.sqrt(6) if finite.size >= 3 else 0.0
+        time_err = np.hypot(noise / slope_lo, noise / slope_hi)  # (the noise moves each time by noise/slope there)
+        time_err = np.hypot(time_err, (xs[-1] - xs[0]) / (n - 1) / 2)
+        return sign * slope, sign * intercept, slope * time_err / (t_hi - t_lo)
+
     def _calculate_risetime_edge(self, x_data, y_data, vline, measurements, board_idx, edge_from_data=False):
         """Calculate rise time by fitting a line to the steepest edge near the trigger point, in the direction board
-        board_idx triggers on (the measured channel's board, or the board that triggers it)."""
+        board_idx triggers on (the measured channel's board, or the board that triggers it): the edge nearest the
+        trigger point, not taking in any other. An edge with fewer than 3 samples between 20% and 80% is measured from
+        where it passes 20% and 80% (see _fast_edge)."""
         state = self.state
         fitwidth = (state.max_x - state.min_x) * state.fitwidthfraction
         trigger_rising = not state.fallingedge[board_idx]
@@ -907,47 +996,34 @@ class DataProcessor:
             hline_pos = (state.triggerlevel - 127) * state.yscale * 256
             hline_threshold = hline_pos + state.triggerdelta[board_idx] * state.yscale * 256
 
-        # Find where the signal crosses the trigger threshold
-        # This narrows our search significantly
-        crossings = np.where(np.diff(np.sign(yc - hline_threshold)))[0]
-
-        if len(crossings) == 0:
+        # The edge where the signal crosses the trigger threshold nearest the trigger point, in the trigger's direction
+        # (a math channel may be inverted: in either direction), and the samples around it up to halfway to the
+        # crossings before and after it, so that the search for the steepest part takes in no other edge
+        span = self._edge_span(xc, yc, vline, hline_threshold, None if edge_from_data else trigger_rising)
+        if span is None:
             # No crossing found, return NaN
             return self._set_risetime_nan(measurements, trigger_rising)
-
-        # Find crossing closest to vline
-        vline_idx = np.argmin(np.abs(xc - vline))
-        closest_crossing_idx = crossings[np.argmin(np.abs(crossings - vline_idx))]
-
-        # Define search region: scale with data size for faster signals
-        # Use 10% of data or at least 5 samples, whichever is larger
-        search_range = max(5, xc.size // 10)
-        search_start = max(0, closest_crossing_idx - search_range)
-        search_end = min(len(xc), closest_crossing_idx + search_range)
-
-        rising = trigger_rising
-        if edge_from_data:
-            # (and it may be inverted, so take the direction that edge goes in)
-            rising = bool(np.mean(yc[closest_crossing_idx + 1:search_end]) >
-                          np.mean(yc[search_start:closest_crossing_idx + 1]))
-        edge = self._find_steepest_edge(xc, yc, search_start, search_end, y_20_threshold, y_80_threshold, rising)
-
-        # If no valid edge found, return NaN
-        if edge is None:
-            return self._set_risetime_nan(measurements, rising)
+        start, end, crossing, rising = span
+        xs, ys = xc[start:end], yc[start:end]
+        edge = self._find_steepest_edge(xs, ys, 0, len(xs), y_20_threshold, y_80_threshold, rising)
 
         # Use "Falltime" for falling edges, "Risetime" for rising edges
         time_label = "Risetime" if rising else "Falltime"
         error_label = f"{time_label} error"
 
-        # Use the best fit data found
-        x_fit, y_fit = edge
-
         try:
-            # Linear fit: y = mx + b
-            coeffs, cov = np.polyfit(x_fit, y_fit, 1, cov=True)
-            slope, intercept = coeffs
-            slope_err = np.sqrt(cov[0, 0])
+            if edge is not None:
+                # Linear fit to the best fit data found: y = mx + b
+                x_fit, y_fit = edge
+                coeffs, cov = np.polyfit(x_fit, y_fit, 1, cov=True)
+                slope, intercept = coeffs
+                slope_err = np.sqrt(cov[0, 0])
+            else:
+                # Fewer than 3 samples between 20% and 80%: an edge about as fast as the sampling, or faster
+                fast = self._fast_edge(xs, ys, crossing - start, rising, y_20_threshold, y_80_threshold)
+                if fast is None:
+                    return self._set_risetime_nan(measurements, rising)
+                slope, intercept, slope_err = fast
 
             # Calculate the signal amplitude (max - min in entire region)
             y_amp = np.max(yc) - np.min(yc)
@@ -1001,7 +1077,10 @@ class DataProcessor:
 
     def _calculate_risetime_piecewise(self, x_data, y_data, vline, measurements, board_idx, edge_from_data=False):
         """Calculate rise time using the original piecewise function approach (for square waves), for an edge in the
-        direction board board_idx triggers on (the measured channel's board, or the board that triggers it)."""
+        direction board board_idx triggers on (the measured channel's board, or the board that triggers it): the step is
+        fitted to the edge nearest the trigger point, from halfway to the edge before it to halfway to the one after
+        it. An edge with fewer than 3 samples between 20% and 80% doesn't pin down the ramp's slope: it is measured as
+        by the edge method."""
         state = self.state
         falling = bool(state.fallingedge[board_idx])
 
@@ -1013,9 +1092,22 @@ class DataProcessor:
             return self._set_risetime_nan(measurements, not falling)
 
         if edge_from_data:
-            # A math channel may be inverted: take the direction of the step in the fit window
-            quarter = xc.size // 4
-            falling = bool(np.mean(yc[-quarter:]) < np.mean(yc[:quarter]))
+            # A math channel: the trigger threshold isn't in its units, and it may be inverted, so take the edge where
+            # it crosses its own mid level, in either direction
+            level = (np.min(yc) + np.max(yc)) / 2
+        else:
+            level = (state.triggerlevel - 127) * state.yscale * 256 + state.triggerdelta[board_idx] * state.yscale * 256
+        span = self._edge_span(xc, yc, vline, level, None if edge_from_data else not falling)
+        if span is None:
+            return self._set_risetime_nan(measurements, not falling)
+        start, end, _, rising = span
+        falling = not rising
+        xc, yc = xc[start:end], yc[start:end]
+        if xc.size < 10:
+            return self._set_risetime_nan(measurements, not falling)
+        y_20, y_80 = np.min(yc) + 0.2 * np.ptp(yc), np.min(yc) + 0.8 * np.ptp(yc)
+        if np.count_nonzero((yc > y_20) & (yc < y_80)) < 3:
+            return self._calculate_risetime_edge(x_data, y_data, vline, measurements, board_idx, edge_from_data)
 
         # Use "Falltime" for falling edges, "Risetime" for rising edges
         time_label = "Falltime" if falling else "Risetime"
