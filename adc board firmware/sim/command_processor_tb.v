@@ -2,8 +2,10 @@
 // over USB and let a failed firmware update be tried again: a flash command the flash controller doesn't finish is
 // aborted (reply EE0000EE) and the controller reset; garbled flash writes/erases (wrong padding) are refused (201/223);
 // a reload or clock switch needs the exact padding the software sends, so an upload stream that got out of step can't
-// load a half-written flash; a partial command is dropped; and after a long time without commands the command handler
-// and flash controller are reset. Timeouts are shortened for the simulation. Run with run_command_processor_tb.sh.
+// load a half-written flash; so do the other commands that change something lasting (readout, SPI, SPI mode, PLL reset
+// and phase step, downsampling, relays, clock output, fan, place in the chain, trigger delay/holdoff, watchdog test),
+// and an out-of-step stream sets off none of them; a partial command is dropped; and after a long time without
+// commands the command handler and flash controller are reset. Timeouts are shortened for the simulation. Run with run_command_processor_tb.sh.
 // Options: +onlylost (only the out-of-step upload streams), +skiphang (not the hung flash controller).
 `timescale 1ns/1ps
 module tb;
@@ -88,6 +90,31 @@ module tb;
   reg [31:0] counters0, ver; integer t0, fr0, m, j;
   reg reload_seen = 0, clkswitch_seen = 0, erase_seen = 0;
   always @(posedge clk) begin if (reloadflash) reload_seen = 1; if (clkswitch) clkswitch_seen = 1; if (flash_bulk_erase) erase_seen = 1; end
+  // the effects of the other guarded commands: seen while watching, against a snapshot taken when watching started
+  reg watch = 0, pll_seen = 0, phase_seen = 0, spi_seen = 0, readout_seen = 0, change_seen = 0;
+  reg [7:0] snap_boardout, snap_fan, snap_dsm, snap_fl, snap_t0, snap_t1; reg [4:0] snap_ds; reg [1:0] snap_mode;
+  reg snap_clkout, snap_hr; reg [31:0] snap_wd; reg [8*24:1] what_changed;
+  task snapshot; begin
+    snap_boardout = dut.boardout; snap_fan = dut.fanpwm; snap_dsm = dut.downsamplemerging; snap_fl = dut.firstlast;
+    snap_t0 = dut.trigger_options[0]; snap_t1 = dut.trigger_options[1]; snap_ds = dut.downsample; snap_mode = dut.spi_mode;
+    snap_clkout = dut.clkout_ena; snap_hr = dut.highres; snap_wd = dut.watchdog_counter;
+    pll_seen = 0; phase_seen = 0; spi_seen = 0; readout_seen = 0; change_seen = 0; what_changed = "";
+  end endtask
+  always @(posedge clk) if (watch) begin
+    if (pllreset) pll_seen = 1;
+    if (dut.phasestep != 0) phase_seen = 1;
+    if (dut.spics != 8'hff) spi_seen = 1;
+    if (dut.state == dut.TX_DATA1) readout_seen = 1;
+    if ((dut.boardout & 8'hF7) !== (snap_boardout & 8'hF7)) begin change_seen = 1; what_changed = "relays"; end // (bit 3: probe comp.)
+    if (dut.fanpwm !== snap_fan) begin change_seen = 1; what_changed = "fan"; end
+    if (dut.downsample !== snap_ds || dut.downsamplemerging !== snap_dsm || dut.highres !== snap_hr) begin change_seen = 1; what_changed = "downsampling"; end
+    if (dut.firstlast !== snap_fl) begin change_seen = 1; what_changed = "place in the chain"; end
+    if (dut.trigger_options[0] !== snap_t0 || dut.trigger_options[1] !== snap_t1) begin change_seen = 1; what_changed = "trigger delay/holdoff"; end
+    if (dut.spi_mode !== snap_mode) begin change_seen = 1; what_changed = "SPI mode"; end
+    if (dut.clkout_ena !== snap_clkout) begin change_seen = 1; what_changed = "clock output"; end
+    if (dut.watchdog_counter !== snap_wd) begin change_seen = 1; what_changed = "watchdog fired"; end
+  end
+  reg [7:0] gc0; integer nrefused;
 
   initial begin
     // wait for the command handler to be ready (after its bootup SPI command)
@@ -143,13 +170,73 @@ module tb;
     send8(7,0,0,0,99,99,99,99); reply(2000); check(got && r[0] == 1 && clkswitch, "clock switch with the right padding: switched");
     send8(7,0,0,0,99,99,99,99); reply(2000); check(got && r[0] == 0 && !clkswitch, "  and back");
 
+    // the other commands that change something lasting: done with the software's padding, refused (and counted) without
+    send8(2,23,0,0,0,0,0,0); reply(2000); gc0 = r[23:16]; nrefused = 0;
+    watch = 1; snapshot;
+    send8(5,99,99,99,100,100,100,101); reply(2000); cycles(200); nrefused = nrefused + 1;
+    check(got && r == 32'hEE0000ED && !pll_seen, "PLL reset, wrong padding: refused (EE0000ED), no reset");
+    send8(5,99,99,99,100,100,100,100); reply(2000); cycles(200);
+    check(got && r == 5 && pll_seen, "  with the software's padding: reset");
+    snapshot;
+    send8(6,0,2,1,100,100,100,99); reply(2000); nrefused = nrefused + 1;
+    check(!got && !phase_seen, "phase step, wrong padding: no step (and no reply)");
+    send8(6,7,2,1,100,100,100,100); reply(2000); nrefused = nrefused + 1;
+    check(!got && !phase_seen, "  of a PLL that doesn't exist: no step");
+    send8(6,0,2,1,100,100,100,100); reply(2000);
+    check(!got && phase_seen, "  with the software's padding: stepped (no reply)");
+    snapshot;
+    send8(3,0,0,2,3,100,99,3); reply(2000); nrefused = nrefused + 1;
+    check(got && r == 32'hEE0000ED && !spi_seen, "SPI write, wrong padding: refused, no chip selected");
+    send8(3,0,0,2,3,100,100,5); reply(2000); nrefused = nrefused + 1;
+    check(got && r == 32'hEE0000ED && !spi_seen, "  with 5 bytes: refused");
+    send8(3,0,0,2,3,100,100,3); reply(2000);
+    check(got && r != 32'hEE0000ED && spi_seen, "  with the software's padding: written");
+    snapshot;
+    send8(4,1,0,0,0,0,0,1); reply(2000); nrefused = nrefused + 1;
+    check(got && r == 32'hEE0000ED && !change_seen, "SPI mode, wrong padding: refused, unchanged");
+    send8(4,1,0,0,0,0,0,0); reply(2000); check(got && r == 1 && dut.spi_mode == 1, "  with the software's padding: set");
+    send8(4,0,0,0,0,0,0,0); reply(2000); snapshot;
+    send8(9,3,1,8,100,100,100,0); reply(2000); nrefused = nrefused + 1;
+    check(got && r == 32'hEE0000ED && !change_seen, "downsample, wrong padding: refused, unchanged");
+    send8(9,3,1,8,100,100,100,100); reply(2000);
+    check(got && r == 9 && dut.downsample == 3 && dut.highres && dut.downsamplemerging == 8, "  with the software's padding: set");
+    send8(9,0,0,1,100,100,100,100); reply(2000); snapshot;
+    send8(10,1,1,0,0,0,0,7); reply(2000); nrefused = nrefused + 1;
+    check(got && r == 32'hEE0000ED && !change_seen, "relay, wrong padding: refused, unchanged");
+    send8(10,1,2,0,0,0,0,0); reply(2000); nrefused = nrefused + 1;
+    check(got && r == 32'hEE0000ED && !change_seen, "  with value 2: refused");
+    send8(10,1,!snap_boardout[1],0,0,0,0,0); reply(2000); check(got && dut.boardout[1] == !snap_boardout[1], "  with the software's padding: set");
+    send8(10,1,snap_boardout[1],0,0,0,0,0); reply(2000); snapshot;
+    send8(2,6,1,100,100,100,100,99); reply(2000); nrefused = nrefused + 1;
+    send8(2,21,8'h40,100,100,100,100,0); reply(2000); nrefused = nrefused + 1;
+    send8(2,9,0,0,99,99,99,0); reply(2000); nrefused = nrefused + 1;
+    send8(2,14,1,0,99,99,99,0); reply(2000); nrefused = nrefused + 1;
+    send8(2,20,5,6,0,0,0,1); reply(2000); nrefused = nrefused + 1;
+    check(got && r == 32'hEE0000ED && !change_seen, "fan, clock output, place in chain, trigger delay, wrong padding: refused");
+    send8(2,6,1,100,100,100,100,100); reply(2000); check(got && dut.fanpwm == 8'hff, "  fan on/off with the software's padding: set");
+    send8(2,21,8'h40,100,100,100,100,100); reply(2000); check(got && dut.fanpwm == 8'h40, "  fan PWM with the software's padding: set");
+    send8(2,9,0,0,99,99,99,99); reply(2000); check(got && !dut.clkout_ena, "  clock output with the software's padding: set");
+    send8(2,14,1,0,99,99,99,99); reply(2000); check(got && dut.firstlast == 1, "  place in chain with the software's padding: set");
+    send8(2,20,5,6,0,0,0,0); reply(2000); check(got && r == 120 && dut.trigger_options[0] == 5 && dut.trigger_options[1] == 6, "  trigger delay/holdoff with the software's padding: set");
+    send8(2,9,1,0,99,99,99,99); reply(2000); send8(2,14,0,0,99,99,99,99); reply(2000); send8(2,20,0,0,0,0,0,0); reply(2000);
+    send8(2,21,snap_fan,100,100,100,100,100); reply(2000); snapshot;
+    send8(13,0,0,0,0,0,0,1); send8(2,0,0,0,0,0,0,0); reply(2000); nrefused = nrefused + 1;
+    check(got && r == ver && !change_seen, "watchdog test, wrong padding: refused, answers right away");
+    send8(0,99,99,98,40,0,0,0); reply(2000); nrefused = nrefused + 1;
+    check(!got && !readout_seen, "readout, wrong padding: no data sent");
+    send8(0,99,99,99,40,0,0,0); reply(2000); check(got && readout_seen, "  with the software's padding: data sent");
+    drain; watch = 0;
+    send8(2,23,0,0,0,0,0,0); reply(2000);
+    check(got && r[23:16] == gc0 + nrefused, "  garbled commands counted (command 2, 23)");
+    $display("  (%0d refused)", r[23:16] - gc0);
+
     end
     // a firmware upload stream that is out of step by m bytes (bytes lost on the way), for m = 1..7, over addresses
     // 0x000200-0x000227 with odd data: in step, those are harmless writes; out of step, the old firmware sees
     // "2,19,<odd>" (reload from flash) at 0x000213 for m=2, and "7,..." (clock switch) at 0x000207 for m=3
     for (k = 0; k < 64; k = k + 1) mem[k] = 8'h5A;
     for (m = 1; m < 8; m = m + 1) begin
-      reload_seen = 0; clkswitch_seen = 0; erase_seen = 0;
+      reload_seen = 0; clkswitch_seen = 0; erase_seen = 0; watch = 1; snapshot;
       for (k = 0; k < 40; k = k + 1) begin
         if (k == 0) begin // the first m bytes of the first write are lost
           for (j = m; j < 8; j = j + 1) sendb(j == 0 ? 16 : j == 1 ? 0 : j == 2 ? 2 : j == 3 ? 0 : j == 4 ? 8'h13 : j == 5 ? 100 : j == 6 ? 101 : 102);
@@ -157,9 +244,12 @@ module tb;
         else send8(16, 0, 2, k[7:0], 8'h13, 100, 101, 102);
       end
       cycles(40*400 + 4000); drain; cycles(5000); nseen = nresp; // (and the rest of a partial command dropped)
+      watch = 0;
       send8(2,0,0,0,0,0,0,0); reply(4000);
       $display("  stream %0d bytes out of step: reload %0d, clock switch %0d, erase %0d, answers afterwards %0d", m, reload_seen, clkswitch_seen, erase_seen, got && r == ver);
+      $display("    PLL reset %0d, phase step %0d, SPI %0d, readout %0d, other change %0d %0s", pll_seen, phase_seen, spi_seen, readout_seen, change_seen, what_changed);
       check(!reload_seen && !clkswitch_seen && !erase_seen && got && r == ver, "upload stream out of step: no reload, clock switch or erase; answers afterwards");
+      check(!pll_seen && !phase_seen && !spi_seen && !readout_seen && !change_seen, "  and none of the other guarded commands");
       if (clkswitch) begin send8(7,0,0,0,99,99,99,99); reply(2000); end // (old firmware: switch back)
     end
     check(mem[60] == 8'h5A, "  nothing erased");

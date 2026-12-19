@@ -10,6 +10,6 @@ Quad-Serial configuration device dummy clock cycle: 8
 
 Notes:
 
-- Data checksum for this conversion is 0x0E712F6F
+- Data checksum for this conversion is 0x0E8AD9B2
 
 - All the addresses in this file are byte addresses
