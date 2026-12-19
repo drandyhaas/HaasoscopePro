@@ -1956,6 +1956,8 @@ class MainWindow(TemplateBaseClass):
 
     def dostartstop(self):
         if self.state.paused:
+            if self.firmware_operation_in_progress:
+                return  # (the boards' flash is being written or read: reading events in between would garble it)
             self.update_timer.start(0)  # 0ms interval for fastest refresh
             self.measurement_timer.start(20)  # 20ms interval = 50 Hz for measurements
             self.status_timer.start(200)  # Start status timer at 5 Hz
@@ -3342,7 +3344,8 @@ class MainWindow(TemplateBaseClass):
     def load_reference_lines_slot(self):
         """Slot for loading reference waveforms from a file."""
         success = load_reference_lines(self, self.reference_data, self.reference_visible,
-                                      self.math_reference_data, self.math_reference_visible)
+                                      self.math_reference_data, self.math_reference_visible,
+                                      num_channels=self.state.num_board * self.state.num_chan_per_board)
         if success:
             # Update the checkbox for the active channel
             self.update_reference_checkbox_state()
@@ -3543,7 +3546,8 @@ class MainWindow(TemplateBaseClass):
                 self.math_window.math_channels_changed.emit()
 
         # 2. Reconfigure the hardware for the active board. This can reset settings.
-        setupboard(self.controller.usbs[active_board], s.dopattern, is_two_channel, s.dooverrange, s.basevoltage == 200)
+        setupboard(self.controller.usbs[active_board], s.dopattern, is_two_channel, s.dooverrange, s.basevoltage == 200,
+                   s.tad[active_board])
         # Tell all boards, not just this one: whether single- and two-channel boards are mixed can change the setting
         # the others need (see tell_downsample). And keep the user's high resolution choice.
         highres = 1 if self.ui.actionHigh_resolution.isChecked() else 0
@@ -3707,7 +3711,8 @@ class MainWindow(TemplateBaseClass):
             # Ensure board N+1 is in single-channel mode
             if s.dotwochannel[board + 1]:
                 s.dotwochannel[board + 1] = False
-                setupboard(self.controller.usbs[board + 1], s.dopattern, False, s.dooverrange, s.basevoltage == 200)
+                setupboard(self.controller.usbs[board + 1], s.dopattern, False, s.dooverrange, s.basevoltage == 200,
+                           s.tad[board + 1])
                 highres = 1 if self.ui.actionHigh_resolution.isChecked() else 0
                 self.controller.tell_downsample_all(s.downsample, highres)  # all boards: mixed modes may have changed
                 self.time_changed()  # which can change the downsample factor, and so the time axis

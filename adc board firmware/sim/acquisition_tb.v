@@ -157,7 +157,7 @@ module acquisition_tb;
   reg [8*256:1] planfile, dumpfile;
 
   task arm_cmd; begin // command 1, as the software polls: trigger type 1 (rising edge), channel type, post-trigger length
-    post = EXPECT_SAMPLES + EXTRA - TRIGGERPOS + 1;
+    post = EXPECT_SAMPLES + EXTRA - TRIGGERPOS + 1 - tot; // (data_processor.readout_lengths, on a board triggering itself)
     send8(1, 1, two_ch, 99, post[7:0], post[15:8], post[23:16], post[31:24]);
   end endtask
 
@@ -185,7 +185,7 @@ module acquisition_tb;
           send8(9, dsamp, hres, merging, 100, 100, 100, 100); reply(2000);
           // (128: no runt rejection)
           send8(8, TRIGGERLEVEL + 1, TRIGGERDELTA, 0, TRIGGERPOS + TRIGGERSHIFT, tot, 0, 128); reply(2000);
-          send8(2, 7, TRIGGERPOS + 5, 0, 0, 0, 0, 0); reply(2000);
+          send8(2, 7, TRIGGERPOS + 5 + tot, 0, 0, 0, 0, 0); reply(2000); // (pre-trigger length, see readout_lengths)
           send8(2, 20, delay, 0, 0, 0, 0, 0); reply(2000); // trigger delay, no holdoff
           last_two = two; last_merging = merging; last_ds = dsamp; last_hres = hres; last_tot = tot; last_delay = delay;
         end

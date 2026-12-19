@@ -1008,12 +1008,16 @@ class PlotManager(pg.QtCore.QObject):
         color = pen.color()
         color.setAlpha(100)
         new_pen = pg.mkPen(color, width=1)
+        # A copy of this event's data: x and y can be views of the live buffers, which the next event overwrites in
+        # place, and pyqtgraph keeps the arrays it is given (so every persist line, and their average, would show the
+        # latest event)
+        x, y = x.copy(), y.copy()
         persist_item = self.plot.plot(x, y, pen=new_pen, skipFiniteCheck=True, connect="finite")
         # If heatmap mode is enabled, hide the individual persist lines
         persist_item.setVisible(self.state.persist_lines_enabled[line_idx] and not self.state.persist_heatmap_enabled[line_idx])
 
-        # Store a copy of the data for later heatmap removal
-        persist_lines.append((persist_item, time.time(), line_idx, x.copy(), y.copy()))
+        # (the same copy, for the heatmap's removal of this trace later)
+        persist_lines.append((persist_item, time.time(), line_idx, x, y))
 
         # If heatmap mode is enabled, add this trace to the heatmap
         if self.state.persist_heatmap_enabled[line_idx]:

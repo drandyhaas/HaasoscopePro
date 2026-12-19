@@ -248,7 +248,17 @@ class DataSocket:
             last_progress = time.time()
 
     # Acquisition-control commands. These run on the GUI thread (see run_on_gui_thread).
+    def acquisition_allowed(self):
+        """False while the boards' flash is being written or read (the firmware progress dialog lets queued commands
+        run in between the flash commands: starting acquisition there, or sending the boards anything, would garble
+        the upload), and while the Run button is off (outdated firmware, after a firmware update, no boards)."""
+        if self.hspro.firmware_operation_in_progress or not self.hspro.ui.runButton.isEnabled():
+            print("SCPI: acquisition can't be started now (a firmware operation, or Run is disabled)")
+            return False
+        return True
+
     def do_start(self):
+        if not self.acquisition_allowed(): return
         s = self.hspro.state
         if s.getone: self.hspro.single_clicked()
         if s.paused: self.hspro.dostartstop()
@@ -257,11 +267,13 @@ class DataSocket:
         if not self.hspro.state.paused: self.hspro.dostartstop()
 
     def do_single(self):
+        if not self.acquisition_allowed(): return
         s = self.hspro.state
         if not s.getone: self.hspro.single_clicked()
         if s.paused: self.hspro.dostartstop()
 
     def do_force(self):
+        if not self.acquisition_allowed(): return
         s = self.hspro.state
         if not s.isrolling: self.hspro.rolling_clicked()
         if not s.getone: self.hspro.single_clicked()
