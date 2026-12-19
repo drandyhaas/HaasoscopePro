@@ -49,7 +49,8 @@ module triggerer(
    
 );
 
-//exttrigin is boardin[4], SMA in on back panel
+// exttrigin is the SMA input on the back panel ("Ext Trig In", the top level's exttrigin, pin E16; not boardin[4],
+// which goes to a pad that isn't connected on the board), shown on LED2
 assign led = exttrigin;
 
 integer     rollingtriggercounter = 0;
