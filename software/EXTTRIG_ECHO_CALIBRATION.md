@@ -1,446 +1,127 @@
-# External Trigger Echo Delay Calibration
-
-## Overview
-
-The Haasoscope Pro supports daisy-chaining multiple boards via LVDS connections. When multiple boards are synchronized, one board can generate triggers that propagate to other boards through the LVDS chain. However, LVDS signal propagation introduces delays that vary based on cable length and board position in the chain.
-
-The **LVDS delay calibration** mechanism automatically measures and compensates for these trigger propagation delays, ensuring that waveforms from all boards are correctly time-aligned.
-
-## Quick Start
-
-**Automatic Calibration (Recommended):**
-
-The system automatically performs LVDS calibration in these scenarios:
-
-1. **Initial Setup**: After PLL reset completes during startup, calibration runs automatically for the initial trigger board
-2. **Switching Trigger Sources**: When you set a different board to channel-based trigger (Rising/Falling Ch0 or Ch1), calibration runs automatically if no saved calibration exists for that trigger board
-3. **Restoring Saved Calibrations**: When switching to a trigger board with existing calibration, the saved values are restored automatically
-
-**To use:**
-1. Start the application (PLL reset happens automatically)
-2. Wait for initial LVDS calibration to complete (~5-50 acquisition cycles per board)
-3. Switch trigger sources as needed - calibration is automatic!
-
-**Manual Calibration:**
-
-You can also manually trigger calibration via **Calibration → Board LVDS delays** menu.
-
-**Important Notes:**
-- Only one board can be self-triggering at a time (enforced automatically)
-- Calibration runs asynchronously in the event loop (UI remains responsive)
-- Each trigger source board has its own saved calibration set
-- PLL resets are blocked during calibration to prevent interference
-- Automatic calibration requires acquisition to be running (not paused)
-
-## Architecture
-
-### Event-Driven Calibration
-
-The calibration system is **non-blocking** and runs asynchronously:
-
-1. `calibrate_lvds_delays()` validates configuration and sets up state
-2. Returns immediately to the UI
-3. Calibration progresses in background via `_get_predata()` during normal acquisition
-4. Each board is calibrated sequentially
-5. Results are saved and firmware is updated when complete
-
-State tracking in `scope_state.py`:
-```python
-self.lvds_calibration_active = False          # Whether calibration is running
-self.lvds_calibration_boards = []             # Boards to calibrate
-self.lvds_calibration_current_idx = 0         # Current board index
-self.lvds_calibration_cycles = 0              # Cycles spent on current board
-self.lvds_calibration_max_cycles = 50         # Timeout threshold
-self.lvds_calibration_results = []            # Accumulated results
-self.lvds_calibration_sets = {}               # Saved calibrations per trigger board
-```
-
-### Delay Compensation Split
-
-Delay compensation is split between **firmware** and **software** for optimal precision:
-
-**Firmware (send_trigger_info)** - Coarse 40-sample quantization:
-```python
-triggerpos += int(8 * lvdstrigdelay[board] / 40 / downsamplefactor / factor)
-```
-- Adjusts trigger position in 40-sample chunks
-- Applied when trigger threshold/mode changes
-- Limited precision but faster hardware response
-
-**Software (data_processor.py)** - Fine sample-level residual:
-```python
-# Total correction needed (in full-rate ADC samples)
-total_lvds_correction = 8 * lvdstrigdelay[board] / downsamplefactor
-
-# What firmware already applied (in full-rate ADC samples, accounting for quantization and two-channel mode)
-fw_lvds_correction = 40 * factor * int(8 * lvdstrigdelay[board] / 40 / downsamplefactor / factor)
-
-# Software applies the fine residual (converted to per-channel samples for two-channel mode)
-offset -= int((total_lvds_correction - fw_lvds_correction) / factor)
-```
-- `factor = 2` in two-channel mode (1.6 GHz per channel), `factor = 1` otherwise (3.2 GHz)
-- Corrects for firmware quantization error
-- Sample-level precision for perfect alignment
-- Applied during waveform data processing
-
-**Why split?**
-- Firmware operates in fixed 40-sample windows
-- Software can adjust per-sample for fine alignment
-- Combined approach gives best of both: fast firmware response + precise software correction
-
-### Saved Calibrations
-
-Calibrations are **saved per trigger source board**:
-
-```python
-state.lvds_calibration_sets = {
-    0: {1: 4.5, 2: 9.2, 3: 13.8},  # When Board 0 is trigger source
-    1: {0: 3.8, 2: 4.6, 3: 9.1},   # When Board 1 is trigger source
-    2: {0: 8.9, 1: 4.2, 3: 4.7},   # When Board 2 is trigger source
-}
-```
-
-When you switch trigger sources (by setting a different board to channel-based triggering):
-1. All other boards are automatically set to external trigger
-2. Previously saved calibration for that trigger board is restored
-3. If no saved calibration exists, automatic calibration starts (if acquisition is running)
-4. Firmware trigger positions are updated
-
-## Hardware Topology
-
-Boards are connected in a daisy-chain configuration:
-
-```
-Board 0 <--LVDS--> Board 1 <--LVDS--> Board 2 <--LVDS--> Board N-1
-```
-
-Key signals transmitted over LVDS between boards:
-- **lvdsout_trig** / **lvdsin_trig**: Forward trigger signal (board i → board i+1)
-- **lvdsout_trig_b** / **lvdsin_trig_b**: Backward trigger signal (board i → board i-1)
-- **clkout** / **clkin**: Clock synchronization
-
-The trigger signals can propagate in both directions:
-- **Forward**: From lower-indexed board to higher-indexed board
-- **Backward**: From higher-indexed board to lower-indexed board (includes tuning factor)
-
-## Firmware Components
-
-### Phase Difference Registers
-
-The firmware tracks trigger signal timing using phase counters:
-
-- **`phase_diff`** (16-bit): Measures timing of forward trigger signal (lvdsin_trig)
-- **`phase_diff_b`** (16-bit): Measures timing of backward trigger signal (lvdsin_trig_b)
-
-Read via commands in `command_processor.v`:
-- **Command 2, Subcommand 12**: Returns `phase_diff`
-- **Command 2, Subcommand 13**: Returns `phase_diff_b`
-
-The firmware returns the phase measurement in bytes `res[0]` and `res[1]`. Consistent values (res[0] == res[1]) indicate stable phase alignment.
-
-### Trigger Types
-
-- **Type 3**: External trigger mode - board waits for LVDS trigger input
-- **Type 30**: External trigger **echo** mode - enables phase measurement during calibration
-
-## Software Components
-
-### Key Functions
-
-**`calibrate_lvds_delays()`** (`hardware_controller.py:571-658`)
-- Validates exactly one self-triggering board
-- Sets up calibration state and enables echo mode for first board
-- Returns immediately (non-blocking)
-- Calibration proceeds asynchronously in event loop
-
-**`_get_predata(board_idx)`** (`hardware_controller.py:451-557`)
-- Called during each acquisition cycle
-- Contains echo delay measurement logic
-- Progresses through calibration boards sequentially
-- Handles timeout and completion
-
-**`_finish_lvds_calibration()`** (`hardware_controller.py:630-661`)
-- Applies ~16ns board offset correction
-- Saves calibration set indexed by trigger source board
-- Updates firmware trigger positions
-
-**`restore_lvds_calibration(trigger_board)`** (`hardware_controller.py:663-692`)
-- Restores previously saved calibration
-- Called automatically when switching trigger sources
-- Updates firmware if calibration exists
-
-## Calibration Algorithm
-
-### Two Boards Example
-
-**Configuration**: Board 0 generates triggers → Board 1 receives triggers
-
-```
-Board 0 (self-triggering)     Board 1 (ext trigger)
-doexttrig[0] = False           doexttrig[1] = True
-triggertype = 0-2              triggertype = 30 (during calibration)
-```
-
-**Process:**
-
-1. User selects **Calibration → Board LVDS delays**
-2. `calibrate_lvds_delays()` validates and enables echo mode for Board 1
-3. During acquisition, `_get_predata(0)` on Board 0:
-   - Detects `doexttrigecho[1] == True`
-   - Since Board 1 > Board 0: **Forward echo**
-   - Sends Command `[2, 12]` to read `phase_diff`
-4. Firmware returns phase measurement in `res[0]` and `res[1]`
-5. Calculate delay:
-   ```python
-   if res[0] == res[1]:  # Phase is stable
-       lvdstrigdelay = (res[0] + res[1]) / 4  # LVDS cycles
-   ```
-6. Stability check - if consistent with last measurement:
-   - Store `lvdstrigdelay[1]`
-   - Disable echo mode
-   - Apply ~16ns offset: `lvdstrigdelay[1] -= 16/2.5`
-7. Save calibration set for trigger Board 0
-8. Update firmware trigger positions
-
-### Three Boards Example
-
-**Configuration**: Board 1 generates triggers → Boards 0 and 2 receive triggers
-
-```
-Board 0 (ext trig)    Board 1 (self-trig)    Board 2 (ext trig)
-doexttrig[0] = True   doexttrig[1] = False   doexttrig[2] = True
-```
-
-**Calibration sequence:**
-
-1. **Board 0 (Backward echo)**:
-   - Enable `doexttrigecho[0] = True`
-   - Board 1 sends Command `[2, 13]` to read `phase_diff_b`
-   - Calculate: `lvdstrigdelay = (res[0] + res[1]) / 4`
-   - **Apply backward tuning**: `lvdstrigdelay += round(lvdstrigdelay / 11.5, 1)`
-   - Apply offset correction
-
-2. **Board 2 (Forward echo)**:
-   - Enable `doexttrigecho[2] = True`
-   - Board 1 sends Command `[2, 12]` to read `phase_diff`
-   - Calculate: `lvdstrigdelay = (res[0] + res[1]) / 4`
-   - No backward tuning needed
-   - Apply offset correction
-
-3. Save both delays under trigger source Board 1
-
-### Multi-Hop Delays
-
-The echo signal physically travels through all intermediate boards:
-
-**Example**: 4 boards with Board 1 as trigger source
-
-```
-Board 0 ← Board 1 → Board 2 → Board 3
-```
-
-- **Board 0 delay**: 1-hop backward through cable
-- **Board 2 delay**: 1-hop forward through cable
-- **Board 3 delay**: 2-hop forward (Board 1 → Board 2 → Board 3)
-  - Includes Board 2 internal routing + both cables
-  - Approximately 2× single-hop delay
-
-The `phase_diff` measurement captures the **total multi-hop echo time**.
-
-## Board Offset Correction
-
-A ~16ns (~6.4 LVDS cycles) correction is applied to all ext-trig boards:
-
-```python
-for board in range(num_board):
-    if doexttrig[board]:
-        lvdstrigdelay[board] -= 16 / 2.5  # 16ns / 2.5ns per cycle
-```
-
-This compensates for systematic timing offsets in the trigger path.
-
-## Physical Interpretation
-
-Delays are measured in **LVDS clock cycles** (400 MHz = 2.5 ns/cycle):
-
-| LVDS Cycles | Time (ns) | Samples @ 3.2 GHz |
-|-------------|-----------|-------------------|
-| 1.0         | 2.5       | 8                 |
-| 4.5         | 11.25     | 36                |
-| 6.4         | 16.0      | 51                |
-| 10.0        | 25.0      | 80                |
-
-**Conversion factor**: 8 samples per LVDS cycle (3.2 GHz / 400 MHz = 8)
-
-## Safety Features
-
-### Single Self-Triggering Board
-
-The system enforces **exactly one self-triggering board**:
-
-```python
-# In rising_falling_changed() - main_window.py:3504-3514
-if not is_other_boards and not is_external_sma:
-    for board_idx in range(num_board):
-        if board_idx != active_board and not doexttrig[board_idx]:
-            doexttrig[board_idx] = True  # Force to ext trigger
-            set_exttrig(board_idx, True)
-
-    # Restore saved calibration for this trigger board
-    restore_lvds_calibration(active_board)
-```
-
-When you set a board to channel-based triggering, all other boards are automatically switched to external trigger mode.
-
-### PLL Reset Prevention
-
-Automatic PLL resets are blocked during calibration:
-
-```python
-# In update_plot_event() - main_window.py:1132-1134
-elif s.lvds_calibration_active:
-    # Don't trigger PLL resets during LVDS calibration
-    pass
-```
-
-This prevents interruption of the calibration process by transient clock issues.
-
-### External Clock Lock Verification
-
-After PLL reset completes, all ext-trig boards are verified to be locked to external clock:
-
-```python
-# In adjustclocks() - hardware_controller.py:209-212
-if all(x == -10 for x in plljustreset):
-    ensure_boards_locked()  # Check sequentially board 1→N
-```
-
-## Timing Behavior
-
-### Calibration Duration
-
-- **Per board**: 5-50 acquisition cycles (typically ~10 cycles)
-- **4 boards**: ~30-150 total cycles
-- **At 1 kHz trigger rate**: 30-150 ms total
-
-### Firmware Update Timing
-
-Firmware trigger positions are updated:
-1. After LVDS calibration completes
-2. When downsample factor changes
-3. When trigger mode changes
-
-Call to `send_trigger_info()` updates the hardware immediately.
+# Multi-board sync: clocks, and the LVDS trigger delay calibration
+
+Haasoscope Pro boards are chained with sync cables (board 0 → board 1 → board 2 …). Over each cable go a clock and
+a trigger in each direction. This explains how the software keeps the boards' clocks in step, and how it measures and
+makes up for the time a trigger takes from the board that fires it to the others, so that all boards draw a signal at
+the same time.
+
+## Quick start
+
+All of it is automatic:
+
+1. At start-up the boards' clocks are set up in chain order, each board calibrates the capture phase of its ADC's
+   data (the LVDS phase calibration), and then the LVDS trigger delays are calibrated for the trigger board.
+2. Choosing another trigger board (a channel trigger, Rising/Falling, on another board) sets all others to be
+   triggered by it, and uses the delays found before for it, or those it can work out from the hops measured before,
+   or else calibrates them. Calibrating needs acquisition running.
+3. **Calibration → Board LVDS delays** calibrates them again.
+
+Only one board triggers the others (enforced when you choose a trigger board).
+
+## Clocks
+
+Board 0 runs off its own oscillator. Each board after it runs its main PLL off the clock of the board before
+(pllmain's output c1, 80 MHz, the clock of its triggerer, which goes out on the sync cable). So all boards run at
+board 0's frequency, each following the board before in phase. The PLL switches over by itself to the board's own
+oscillator if the clock from the board before stops, and doesn't switch back by itself.
+
+**Phase steps.** The LVDS phase calibration (`start_phase_sweep`, `adjustclocks`) steps a board's c0 (which captures
+the ADC's data) and c1 to put the capture in the middle of the data eye, also later when the temperature has changed
+(re-centering). Since the next board's PLL runs off c1, each step would move all of the next board's clocks, its ADC's
+included, and so its samples in time relative to the other boards. So `do_phase` steps all of the next board's clocks
+the opposite way for every step of a board's c1 (command 6 with counter select 0; the net steps are in
+`state.clock_compensation`). Then only the board's own c1 moves, and every board's ADC samples stay put. `do_phase`
+also steps c3 (400 MHz, the phase detectors' clock, see below) with c1, so that the phase detectors catch the triggers
+the board sends at the same edge of c3 however far its c1 has been stepped. The oversampling calibration and the
+manual phase buttons go through `do_phase` as well.
+
+**PLL reset.** `pllreset(board)` resets the board's PLLs, and those of all boards after it, since they lose their clock
+while it resets: in chain order, each switched back to the clock of the board before as soon as that has its clock
+again, then the first one's steps undone as above, and all of them calibrate their LVDS phase again. The LVDS trigger
+delays are then calibrated again (when the phase calibrations are done), and if boards are oversampling, their
+calibration needs redoing (it steps their clocks). At start-up the boards are reset one by one as they are set up,
+and `use_ext_trigs` switches them over in order.
+
+**Clock check.** Every few seconds, and when all phase calibrations are done, `check_clock_chain` reads each board's
+PLL status (command 2, 5). A board found running off its own oscillator (a sync cable was unplugged, or the board
+before was reset, e.g. by hand) has its PLL reset, with those after it, once the clock from the board before is there
+again; until then the console says to check the cable.
+
+## Triggers
+
+A board that triggers sends the trigger to the next board (`lvdsout_trig` → `lvdsin_trig`) and to the one before
+(`lvdsout_trig_b` → `lvdsin_trig_b`). Each other board catches it at an edge of its clock, passes it on at that edge,
+and takes its event's trigger to be there, less the trigger board's time over threshold (the software sends the other
+boards the trigger board's value, `send_trigger_info`), and with the trigger board's trigger delay already in it. So
+each board's event is late by the time the trigger took to reach it: its LVDS trigger delay,
+`state.lvdstrigdelay[board]`, in units of 2.5 ns (8 samples at 3.2 GS/s). The firmware makes up the whole RAM words of
+it (`send_trigger_info`, `lvds_coarse_words`), and the software the rest (`DataProcessor._calculate_downsample_offset`).
+
+## The calibration (firmware 33 and later)
+
+See `lvds_sync.py`. A board's delay is the sum of the delays of the hops from the trigger board to it, each from a
+board to its neighbour, plus an offset between what the trigger board and the others take as the trigger's time.
+The calibration (`calibrate_lvds_delays`) measures each hop in turn, nearest boards first, over a few events:
+
+- The far board E echoes the trigger back as soon as it catches it (trigger type 30).
+- The near board P (E's neighbour towards the trigger board) measures the round trip with its phase detector: from
+  sending the trigger on until the echo comes back (command 2, 12 for a forward hop, 13 for a backward one).
+- E's other phase detector measures the time from the trigger's arrival until it sent the echo (command 2, 13 for a
+  forward hop, 12 for a backward one): that is how long E waited for its clock edge, which depends on where in E's
+  clock period the trigger arrived, plus constant delays.
+
+The hop's delay is then half of the sum of the two, plus a constant for the direction, plus the difference of the two
+boards' c1 phase steps (`lvds_sync.hop_delay`). The constants come from simulating the chained boards with the delays
+of the firmware's timing analysis (see Simulation below). The firmware keeps the delays in them the same from build to
+build: the trigger outputs are registered in the I/O cells (`FAST_OUTPUT_REGISTER`), and the path from those registers
+to the phase detectors is timed (`coincidence.sdc`), so they catch it at the same edge of c3. (The paths from the
+trigger inputs to the flip-flops that catch the trigger and to the phase detectors' are placed freely; they have moved
+by up to 0.2 ns between builds.)
+
+The phase detectors count on both edges of a 400 MHz clock, so they measure to 1.25 ns, and they say how many
+measurements they have made (modulo 4). A reading counts only if both counts went up by exactly one since the last
+reading, i.e. both measured this event's trigger, and the hop is done when two readings in a row agree (within half a
+tick). The readings are taken in `get_event` once all boards have the event, before they are read out (so none can
+take another one in between). A board that gives no good readings within 50 events keeps its delay from before.
+
+**Capture edge.** E's measurement also tells where in its clock period the trigger arrives. If that is within a
+quarter period of its clock's rising edge, it would be caught a clock early or late at random. Then E catches triggers
+from that direction on the falling edge instead (channeltype bits 3 and 2 of command 1, for the triggers from the
+board before and after; `state.lvds_falling`), and the hop is measured again. Where a trigger from the next board
+arrives depends on the cable's length (it comes back against the clock), and so can one from the board before, with
+skew between the cable's pairs.
+
+**Kept hops.** The hops are kept (`state.lvds_hops`), so the delays for another trigger board can be worked out
+without calibrating if all its hops are known: calibrating with board 0 as the trigger board gives all forward hops,
+with the last board all backward ones. The delays are also saved per trigger board (`state.lvds_calibration_sets`).
+Both are dropped when PLLs are reset in a chain.
+
+**Accuracy.** Per hop, the phase detectors' resolution gives up to about ±0.6 ns, and the constants (from the timing
+models: the FPGA's delays vary from chip to chip and with temperature) a few tenths of a ns. Skew between the cable's two trigger pairs gives an error of half
+of it, since the echo can't tell them apart: Ethernet cables are specified for up to 45 ns per 100 m between pairs,
+but are mostly much better. What remains can be taken out with a board's time offset (toff).
+
+**Before firmware 33** the phase detector only measured the round trip, and the far board's time to catch the trigger
+wasn't known: the delay was the round trip from the trigger board to the far board, halved, less 16 ns (measured with
+two boards and short cables). That is what the software still does if a board has older firmware.
+
+## Simulation
+
+`adc board firmware/sim/run_multiboard_tb.sh` tests the phase detector (`phase_detector_tb.v`: random measurements of
+both kinds, at random phases of its clock), then simulates two and three chained boards (`multiboard_tb.v`: each board's
+downsampler, triggerer, RAM, command processor and phase detectors, with the trigger and clock paths' delays from the
+timing analysis in its slow and its fast model, `multiboard_delays.json`), runs the calibration as the software does,
+and checks with the software's `DataProcessor` that the boards then draw an edge they all see at the same place: for
+each trigger board, short and long cables, skew between a cable's pairs, phase steps, a time over threshold, the SMA
+trigger, a trigger delay and downsampling. `python multiboard_check.py fit` fits `lvds_sync`'s constants. After a
+firmware build, update the delays: in `adc board firmware`, `quartus_sta -t sim/lvds_delays.tcl > lvds.log`, then
+`python sim/multiboard_check.py delays lvds.log`; and run the check again (refitting the constants if they moved).
 
 ## Troubleshooting
 
-### Calibration Times Out
-
-**Symptoms**: "Board X: Calibration timed out after 50 cycles"
-
-**Causes**:
-- Phase measurements not stabilizing (res[0] != res[1])
-- LVDS clock phase misalignment
-- Cable connection issues
-
-**Solutions**:
-- Check LVDS cable connections
-- Run PLL calibration first
-- Verify external clock lock on all boards
-
-### Waveforms Not Aligned After Calibration
-
-**Check**:
-1. Calibration completed successfully (no timeout messages)
-2. Trigger threshold is stable (not changing during measurement)
-3. Firmware trigger positions updated (check console for "Updating firmware trigger positions")
-4. Downsample factor hasn't changed since calibration
-
-**Debug**:
-- Re-run calibration
-- Check `lvdstrigdelay` values in state
-- Verify both firmware and software compensation are active
-
-### Switching Trigger Sources
-
-When switching which board generates triggers:
-
-1. Select the new trigger board in UI
-2. Set it to channel-based trigger (Rising/Falling Ch0 or Ch1)
-3. System automatically:
-   - Sets all other boards to external trigger
-   - Restores saved calibration for that trigger board (if exists)
-   - **Starts automatic calibration** if no saved calibration exists (requires acquisition running)
-   - Updates firmware trigger positions
-
-You can also manually trigger calibration via **Calibration → Board LVDS delays** menu.
-
-## Implementation Details
-
-### Conversion Constants
-
-```python
-LVDS_FREQ = 400e6          # 400 MHz LVDS clock
-ADC_FREQ = 3.2e9           # 3.2 GHz ADC sampling
-SAMPLES_PER_LVDS = 8       # ADC_FREQ / LVDS_FREQ
-NS_PER_LVDS = 2.5          # 1/LVDS_FREQ * 1e9
-```
-
-### Firmware Trigger Position Quantization
-
-Firmware operates in **40-sample windows**:
-```python
-triggerpos_increment = int(8 * lvdstrigdelay / 40 / downsamplefactor / factor)
-actual_samples = triggerpos_increment * 40 * factor
-```
-
-Residual correction in software ensures sample-level precision.
-
-### Backward Echo Tuning Factor
-
-The `11.5` tuning factor for backward echo:
-```python
-if echoboard < board_idx:  # Backward direction
-    lvdstrigdelay += round(lvdstrigdelay / 11.5, 1)
-```
-
-This empirical correction accounts for asymmetries in the backward signal path timing. The exact value may need adjustment for different hardware configurations.
-
-## API Reference
-
-### State Variables
-
-```python
-state.doexttrig[board]              # True if board uses external trigger
-state.doexttrigecho[board]          # True if board is in echo mode (calibration)
-state.lvdstrigdelay[board]          # Measured delay in LVDS cycles
-state.lvds_calibration_active       # True during active calibration
-state.lvds_calibration_sets[trig_board][board]  # Saved delays per trigger source
-```
-
-### Functions
-
-```python
-controller.calibrate_lvds_delays()
-# Start LVDS calibration (non-blocking)
-# Returns: (success: bool, message: str)
-
-controller.restore_lvds_calibration(trigger_board)
-# Restore saved calibration for trigger_board
-# Returns: bool (True if calibration restored)
-
-controller.send_trigger_info(board)
-# Update firmware trigger position for board
-# Includes LVDS delay compensation
-
-controller.ensure_boards_locked()
-# Verify all ext-trig boards locked to external clock
-# Called after PLL reset
-```
-
-## Version History
-
-- **v32**: Event-driven calibration, firmware/software split compensation, saved calibrations per trigger board, automatic calibration on startup and when switching trigger sources, fixed board processing order for distcorr stabilization
-- **v31**: Menu-based calibration only (removed automatic calibration)
-- **v30**: Multi-board systematic calibration
-- **v29**: Initial doexttrigecho implementation
+- **"Board N gets no clock from board N-1"**: the sync cable between them is unplugged or broken.
+- **"Calibration timed out"**: board N didn't echo, or its readings didn't settle: check the sync cables, and that all
+  boards get the trigger (the console says so if one doesn't).
+- **"Implausible time to catch and echo"**: the far board's reading can't be one (e.g. a glitch on the cable): the
+  calibration skips it and waits for good ones.
+- **Boards still off by a few samples**: skew between the trigger pairs (see Accuracy); use the board's time offset.

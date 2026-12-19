@@ -21,6 +21,7 @@ class DummyOscilloscopeServer:
         self.host = host
         self.port = port
         self.firmware_version = firmware_version
+        self.events_read = 0  # (the phase detectors' measurement count follows it)
         self.noise_enabled = noise_enabled
         self.running = False
         self.server_socket = None
@@ -259,6 +260,13 @@ class DummyOscilloscopeServer:
             # Set aux output selector
             self.board_state["aux_out"] = data[2]
             return struct.pack("<I", 0)
+
+        elif sub_cmd in (12, 13):
+            # The phase detectors' LVDS trigger round trip / time to catch and echo (see lvds_sync): a fixed 8 ticks
+            # of 2.5 ns (on both edges of the clock), and the number of measurements, which goes up with each event
+            ticks = 8
+            v = ticks | (ticks & 3) << 12 | (self.events_read & 3) << 14
+            return struct.pack("<I", v)
 
         elif sub_cmd == 14:
             # Set first/last board
@@ -608,6 +616,7 @@ class DummyOscilloscopeServer:
 
     def _handle_read_data(self, data: bytes) -> bytes:
         """Handle opcode 0 (read captured data)."""
+        self.events_read += 1
         # Extract expected data length from bytes [4:8]
         expect_len = struct.unpack("<I", data[4:8])[0] if len(data) >= 8 else 1000
 

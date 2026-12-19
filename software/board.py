@@ -396,6 +396,17 @@ def clockused(usb, board: int, quiet: bool) -> int:
         return False
 
 
+def pll_status(usb):
+    """The main PLL's status: dict(locked, external (running off the clock from the board before), clkbad0 (no
+    clock from its own oscillator), clkbad1 (no clock from the board before))."""
+    usb.send(bytes([2, 5, 0, 0, 99, 99, 99, 99]))
+    info = usb.recv(4)
+    if len(info) < 4: return None
+    bits = info[1]
+    return dict(locked=bool(getbit(bits, 0)), external=bool(getbit(bits, 1)) and not getbit(bits, 3),
+                clkbad0=bool(getbit(bits, 2)), clkbad1=bool(getbit(bits, 3)))
+
+
 def switchclock(usb, board: int, external: bool):
     """Toggles the clock source and checks the new status."""
     for i in range(4):
