@@ -13,3 +13,4 @@ multiboard_plan_*.txt
 multiboard_dump_*.txt
 multiboard_check.log
 __pycache__/
+bus_sync_tb.vvp

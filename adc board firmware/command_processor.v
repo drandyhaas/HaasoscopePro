@@ -168,8 +168,12 @@ reg [31:0]  o_tdatatemp = 0;
 reg         clkstrprob = 0;
 reg [3:0]   numones=0, numones2=0;
 
-// synced inputs from other clocks
-reg [ 7:0]  acqstate_sync = 0;
+// synced inputs from other clocks: the triggerer's from its 80 MHz clock, the phase detectors' from their 400 MHz one.
+// The LVDS calibration moves those against this one, so these are taken as asynchronous: they're read once they've
+// settled (after acqstate says 251, or the measurement is done), and acqstate itself, read as it changes, gets a
+// synchronizer that never gives a mix of two values.
+wire [ 7:0] acqstate_sync;
+bus_sync #(.W(8)) acqstate_bus_sync (.clk(clk), .d(acqstate), .q(acqstate_sync));
 integer     eventcounter_sync = 0;
 reg [ 9:0]  ram_address_triggered_sync = 0;
 reg [19:0]  sample_triggered_sync = 0;
@@ -181,6 +185,7 @@ reg [7:0]   downsamplemergingcounter_triggered_sync = 0;
 reg [8:0]   triggerphase_sync = 0;
 integer     eventtime_sync = 0;
 reg [7:0]   boardin_sync = 0;
+reg [3:0]   overrange_sync1 = 0, overrange_sync = 0; // (from the ADC, on its own clock)
 reg [15:0]   phase_diff_sync = 0, phase_diff_sync1 = 0;
 reg [15:0]   phase_diff_b_sync = 0, phase_diff_b_sync1 = 0;
 
@@ -205,7 +210,6 @@ endfunction
 integer i;
 always @ (posedge clk) begin
 
-   acqstate_sync <= acqstate;
    eventcounter_sync <= eventcounter;
    ram_address_triggered_sync <= ram_address_triggered;
    sample_triggered_sync <= sample_triggered;
@@ -221,7 +225,9 @@ always @ (posedge clk) begin
    phase_diff_sync <= phase_diff_sync1;
    phase_diff_b_sync <= phase_diff_b_sync1;
    boardin_sync <= boardin;
-   for (i=0;i<4;i=i+1) if (overrange[i]) overrange_counter[i] <= overrange_counter[i] + 1;
+   overrange_sync1 <= overrange;
+   overrange_sync <= overrange_sync1;
+   for (i=0;i<4;i=i+1) if (overrange_sync[i]) overrange_counter[i] <= overrange_counter[i] + 1;
 
    if (probecompcounter==16'd25000) begin
       boardout[3] <= ~boardout[3]; // for probe compensation, 1kHz
