@@ -14,3 +14,6 @@ multiboard_dump_*.txt
 multiboard_check.log
 __pycache__/
 bus_sync_tb.vvp
+downsampler_ref.v
+downsampler_equiv_tb.vvp
+downsampler_equiv_tb.log
