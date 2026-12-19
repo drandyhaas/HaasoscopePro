@@ -7,6 +7,10 @@ Python-based oscilloscope software for the HaasoscopePro hardware.
 ### Installation
 
 ```bash
+# On recent Linux and macOS, first make and activate a virtual environment (else pip fails with
+# "externally-managed-environment"); activate it again in each new terminal:
+python3 -m venv ~/venv && source ~/venv/bin/activate
+
 # Install dependencies from requirements file
 pip install -r requirements.txt
 
@@ -445,11 +449,14 @@ windowspyinstaller.bat
 # macOS
 ./macpyinstaller.sh
 
-# Linux
+# Linux (uses ~/venv/bin/python3; set PYTHON to use another)
 ./linuxpyinstaller.sh
 ```
 
-Executables are created in `dist/` directory.
+Each makes `../../HaasoscopePro_<OS>/HaasoscopePro_<OS>.zip` (outside the repository), with the program in
+`<OS>_HaasoscopeProQt/` and the firmware in `adc board firmware/`. `python test/smoke_test_package.py <zip>` tests one.
+Release builds are made by GitHub Actions instead (see "Making a release" in the main README), with the package
+versions in `requirements-build.txt`.
 
 ### Adding New Per-Channel Settings
 

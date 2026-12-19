@@ -1,8 +1,13 @@
+# Makes ../../HaasoscopePro_Linux/HaasoscopePro_Linux.zip. Run it from the software directory, with the packages of
+# requirements.txt and PyInstaller installed for $PYTHON (default: ~/venv/bin/python3, see the README).
+set -e
+PYTHON="${PYTHON:-$HOME/venv/bin/python3}"
+
 rm -rf build
 rm -rf dist
 
-~/venv/bin/python3 -m PyInstaller HaasoscopeProQt.py
-~/venv/bin/python3 -m PyInstaller dummy_scope/dummy_server.py
+"$PYTHON" -m PyInstaller HaasoscopeProQt.py
+"$PYTHON" -m PyInstaller dummy_scope/dummy_server.py
 
 rm -rf ../../HaasoscopePro_Linux
 mkdir ../../HaasoscopePro_Linux
@@ -24,5 +29,6 @@ cp ft245.rules ../../HaasoscopePro_Linux/Linux_HaasoscopeProQt/
 rm -rf build
 rm -rf dist
 
-zip -rq ../../HaasoscopePro_Linux.zip ../../HaasoscopePro_Linux
+# (from ../.., so that the paths in the zip start with HaasoscopePro_Linux/ rather than ../../)
+(cd ../.. && zip -rq HaasoscopePro_Linux.zip HaasoscopePro_Linux)
 mv ../../HaasoscopePro_Linux.zip ../../HaasoscopePro_Linux/

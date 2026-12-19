@@ -190,14 +190,14 @@ class DataSocket:
                     s.settimeout(1.0)  # Timeout to check runthethread flag
                     #print(f"SCPI socket listening on {self.HOST}:{self.PORT}")
 
-                    conn = None
-                    while self.runthethread and conn is None:
+                    # One client at a time; the next waits in the listen queue. The listening socket stays open from
+                    # one client to the next: closing it would reset a client that connected meanwhile (e.g. right
+                    # after the previous one disconnected).
+                    while self.runthethread:
                         try:
                             conn, addr = s.accept()
                         except socket.timeout:
                             continue
-
-                    if conn:
                         self.serve_client(conn, addr)
             except OSError as e:
                 print(f"SCPI socket error: {e}. Retrying in 5 seconds.")

@@ -5,7 +5,13 @@ class ScopeState:
 
     def __init__(self, num_boards, num_chan_per_board):
         # General and Hardware Configuration
-        self.softwareversion = 32.02
+        # The software version, as text (a number would turn 33.10 into 33.1). Its major version is the firmware version
+        # it works with: software 33.x works with firmware 33, which is the firmware in adc board firmware/output_files/
+        # coincidence_auto.rpd that it installs on boards (`version` in command_processor.v; test/test_firmware_version.py
+        # checks that they agree). Boards with older firmware are offered an update at startup, and boards with newer
+        # firmware a downgrade.
+        self.softwareversion = "33.0"
+        self.firmware_in_software = int(self.softwareversion.split(".")[0])
         self.num_board = num_boards
         self.num_chan_per_board = num_chan_per_board
         self.samplerate = 3.2  # GHz

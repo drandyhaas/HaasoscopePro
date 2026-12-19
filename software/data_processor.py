@@ -361,7 +361,7 @@ class DataProcessor:
             state.triggerphase[board_idx] = state.triggerphase[board_to_use]
 
         sample_triggered = state.sample_triggered[board_idx]
-        triggerphase = state.triggerphase[board_idx] // (2 if state.dotwochannel[board_idx] else 1)
+        triggerphase = state.triggerphase[board_idx]
 
         # Unpack raw 16-bit integers and scale to plotting units
         unpackedsamples = struct.unpack('<' + 'h' * (len(data) // 2), data)
@@ -377,7 +377,7 @@ class DataProcessor:
             npunpackedsamples *= state.extrigboardstdcorrection[primary_board_idx]
 
         # Calculate the total sample offset based on trigger position and hardware delays
-        downsampleoffset = self._calculate_downsample_offset(sample_triggered, board_idx)
+        downsampleoffset = self._calculate_downsample_offset(sample_triggered, triggerphase, board_idx)
 
         # Map the sequential ADC samples into the correct time-ordered array slots
         datasize = xy_data_array[board_idx * 2][1].size
@@ -404,7 +404,7 @@ class DataProcessor:
 
             # CORRECTED: Use the per-board state to decide how to unpack data
             if state.dotwochannel[board_idx]:
-                samp, nsamp, nstart = s * 20 - downsampleoffset - triggerphase, 20, 0
+                samp, nsamp, nstart = s * 20 - downsampleoffset, 20, 0
                 if samp < 0: nsamp, nstart, samp = 20 + samp, -samp, 0
                 if samp + nsamp >= datasize: nsamp = datasize - samp
                 if 0 < nsamp <= 20:
@@ -414,7 +414,7 @@ class DataProcessor:
             else:
                 # Note: The data array is always allocated for 40 samples for simplicity.
                 # For single-channel boards, we only fill the first channel's array.
-                samp, nsamp, nstart = s * 40 - downsampleoffset - triggerphase, 40, 0
+                samp, nsamp, nstart = s * 40 - downsampleoffset, 40, 0
                 if samp < 0: nsamp, nstart, samp = 40 + samp, -samp, 0
                 if samp + nsamp >= datasize: nsamp = datasize - samp
                 if 0 < nsamp <= 40:
@@ -440,14 +440,27 @@ class DataProcessor:
         samples = words[:n * 50].reshape(n, 50)[:, :40]
         return int(np.count_nonzero(samples[:-4] != samples[4:]))
 
-    def _calculate_downsample_offset(self, sample_triggered, board_idx):
-        """Calculates the total sample offset for data alignment."""
+    def _calculate_downsample_offset(self, sample_triggered, triggerphase, board_idx):
+        """
+        Calculates how many places to shift this event's samples back by, so that the sample that triggered lands at the
+        same place in every event.
+        The firmware says where the trigger came: sample_triggered is the time slot (0-19) in a window of two clocks, of
+        10 slots each, triggerphase the LVDS bus (0-3) within the slot, and downsamplemergingcounter which clock of a
+        downsample merging group it was (with downsample > 0, which group of 2^downsample clocks). A slot holds 4
+        samples, or 2 of each channel in two-channel mode (buses 0 and 2 are one channel, 1 and 3 the other).
+        The trigger time is worked out in samples of the channel at the full rate, converted to samples as stored by
+        dividing by the downsample factor, and only then rounded: rounding first, or adding the bus in samples as
+        stored, made the trace jump by up to 5 samples from event to event when downsampling.
+        """
         state = self.state
+        two = state.dotwochannel[board_idx]
+        per_slot = 2 if two else 4  # samples of the channel in a time slot
+        per_clock = 10 * per_slot
         merging = state.downsamplemerging_board[board_idx]  # this board's (single- and two-channel boards can differ)
-        offset = 2 * (sample_triggered + (state.downsamplemergingcounter[board_idx] - 1) % merging * 10) // merging
-        offset += 20 * state.triggershift
-        if not state.dotwochannel[board_idx]:
-            offset *= 2
+        clock = (state.downsamplemergingcounter[board_idx] - 1) % merging
+        in_window = per_slot * sample_triggered + (triggerphase // 2 if two else triggerphase)  # at the full rate
+        stored = per_clock * clock / merging + in_window / state.downsamplefactor
+        offset = math.floor(stored + 0.5) + per_clock * state.triggershift
 
         if state.doexttrig[board_idx]:
             factor = 2 if state.dotwochannel[board_idx] else 1

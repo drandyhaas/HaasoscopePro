@@ -1,0 +1,144 @@
+# Builds the Windows, Mac and Linux release zips with the packaging scripts in software/, and tests each one: the
+# zip's contents, and the packaged program running on a packaged dummy board (software/test/smoke_test_package.py).
+#
+# - On a pull request that changes the build, and when started by hand (Actions > Build > Run workflow): the zips are
+#   kept as the run's artifacts for a few weeks.
+# - On pushing a tag such as 33.0-beta: also makes a DRAFT release with the zips. Publishing that draft (on the
+#   Releases page) is what makes the software offer the update to everyone at their next start, so check it first.
+#   The tag, without any "-beta" ending, must be the software version (softwareversion in software/scope_state.py).
+
+name: Build
+
+on:
+  push:
+    tags: ["*"]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/build.yml"
+      - "software/*pyinstaller*"
+      - "software/requirements*.txt"
+      - "software/HaasoscopeProQt.spec"
+      - "software/test/smoke_test_package.py"
+      - "software/test/test_flash_update.py"
+      - "software/test/test_firmware_downgrade.py"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, name: Windows }
+          - { os: macos-latest, name: Mac }        # Apple Silicon
+          - { os: ubuntu-22.04, name: Linux }      # the oldest available Ubuntu, so the build runs on more systems
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: software
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: software/requirements-build.txt
+
+      - name: Install the libraries Qt's X11 support needs (to package them)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
+            libxcb-render-util0 libxcb-xinerama0 libxcb-xfixes0 libxcb-shape0 libxcb-xkb1 libegl1
+
+      - name: Install the packages
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-build.txt
+          if [ "${{ matrix.name }}" = Mac ]; then
+            # On macOS 14 and later pip picks numpy and scipy built with the new Accelerate, which then fail to load
+            # on macOS 12 and 13. Use their builds for older macOS (with OpenBLAS) instead.
+            site=$(python -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
+            python -m pip install --upgrade --no-deps --only-binary=:all: --platform macosx_12_0_arm64 \
+              --target "$site" "$(grep '^numpy==' requirements-build.txt)" "$(grep '^scipy==' requirements-build.txt)"
+          fi
+          python -m pip list
+
+      - name: Test the firmware update against a fake board
+        run: python test/test_flash_update.py
+
+      - name: Test the startup with a board that has newer firmware (a dummy board)
+        run: python test/test_firmware_downgrade.py
+
+      - name: Check the version numbers
+        run: |
+          python test/test_firmware_version.py
+          version=$(python -c "from scope_state import ScopeState; print(ScopeState(1, 2).softwareversion)")
+          echo "software version $version"
+          if [ "${{ github.ref_type }}" = tag ]; then
+            tag="${{ github.ref_name }}"
+            if [ "${tag%%-*}" != "$version" ]; then
+              echo "::error::tag $tag is not the software version $version: users would be offered the update for ever"
+              exit 1
+            fi
+          fi
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: windowspyinstaller.bat
+
+      - name: Package (Mac)
+        if: runner.os == 'macOS'
+        run: PYTHON=python bash macpyinstaller.sh
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: PYTHON=python bash linuxpyinstaller.sh
+
+      - name: Collect the zip
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          mv "../../HaasoscopePro_${{ matrix.name }}/HaasoscopePro_${{ matrix.name }}.zip" "$GITHUB_WORKSPACE/out/"
+          ls -l "$GITHUB_WORKSPACE/out"
+
+      - name: Test the zip
+        run: python test/smoke_test_package.py "$GITHUB_WORKSPACE/out/HaasoscopePro_${{ matrix.name }}.zip"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: HaasoscopePro_${{ matrix.name }}
+          path: out/HaasoscopePro_${{ matrix.name }}.zip
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: out
+          merge-multiple: true
+
+      - name: Make a draft release with the zips
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          ls -l out
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "Release $TAG exists already: replacing its zips"
+            gh release upload "$TAG" out/*.zip --clobber
+          else
+            gh release create "$TAG" out/*.zip --draft --title "v$TAG" --generate-notes
+          fi

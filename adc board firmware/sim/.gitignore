@@ -1,0 +1,9 @@
+command_processor_sim.v
+command_processor_tb.vvp
+command_processor_tb.log
+acquisition_tb.vvp
+acquisition_plan_*.txt
+acquisition_dump_*.txt
+acquisition_tb_*.log
+acquisition_check.log
+acquisition_check.json
