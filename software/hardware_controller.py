@@ -11,6 +11,7 @@ from usbs import version
 from spi import spicommand, set_spi_mode
 from data_processor import lvds_coarse_words, readout_lengths, readout_fits
 import lvds_sync
+import input_delays
 
 class HardwareControllerSignals(QtCore.QObject):
     critical_error_occurred = QtCore.pyqtSignal(str, str) # title, message
@@ -24,6 +25,8 @@ class HardwareController:
         self.usbs = usbs
         self.state = state
         self.num_board = len(usbs)
+        state.front_ends = [None if isinstance(u, UsbSocketAdapter) else input_delays.front_end(board_revision(u))
+                            for u in usbs]
         self.signals = HardwareControllerSignals()
         self.use_external_clock = [False] * self.num_board
         # Boards set up completely (see setup_connection): only those may have their firmware replaced at startup

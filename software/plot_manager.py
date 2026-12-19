@@ -12,6 +12,7 @@ from scipy.signal import resample, resample_poly, filtfilt, savgol_filter
 from data_processor import find_crossing_distance, trigger_threshold, pulse_stabilizer_level, interleaving_doubles_rate
 from cursor_manager import CursorManager
 from heatmap_manager import HeatmapManager
+from input_delays import line_offsets_ns
 import math
 
 
@@ -487,6 +488,7 @@ class PlotManager(pg.QtCore.QObject):
                             s.extra_trig_correction = distcorrtemp
 
         # Second pass: apply correction and plot
+        input_offsets = line_offsets_ns(s)  # (ns: the channels apart by the delays of their inputs, see input_delays)
         for li in range(self.nlines):
             board_idx = li // s.num_chan_per_board
 
@@ -508,8 +510,8 @@ class PlotManager(pg.QtCore.QObject):
                 if xdata_noresamp is not None:
                     xdata_noresamp = xdata_noresamp - extra_trig_correction
 
-            # Apply per-channel time skew offset
-            time_skew_offset = s.time_skew[li] / s.nsunits  # Convert ns to current time units
+            # Apply per-channel time skew offset, and the correction for the input's delay
+            time_skew_offset = (s.time_skew[li] + input_offsets[li]) / s.nsunits  # Convert ns to current time units
             xdatanew = xdatanew + time_skew_offset
             if xdata_noresamp is not None:
                 xdata_noresamp = xdata_noresamp + time_skew_offset

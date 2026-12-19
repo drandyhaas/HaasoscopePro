@@ -392,6 +392,7 @@ class MainWindow(TemplateBaseClass):
         self.ui.actionVerify_firmware.triggered.connect(self.verify_firmware)
         self.ui.actionUpdate_firmware.triggered.connect(self.update_firmware)
         self.ui.actionBoard_LVDS_delays.triggered.connect(self.calibrate_lvds_delays)
+        self.ui.actionCorrect_input_delays.triggered.connect(self.correct_input_delays_toggled)
         self.ui.actionDo_autocalibration.triggered.connect(lambda: autocalibration(self))
         self.ui.actionOversampling_mean_and_RMS.triggered.connect(lambda: do_meanrms_calibration(self))
         self.ui.actionToggle_trig_stabilizer.triggered.connect(self.trig_stabilizer_toggled)
@@ -568,6 +569,10 @@ class MainWindow(TemplateBaseClass):
     def pulse_stabilizer_toggled(self, checked):
         """Updates the state for pulse stabilizer mode (uses edge midpoint instead of threshold)."""
         self.state.pulse_stabilizer_enabled[self.state.activeboard] = checked
+
+    def correct_input_delays_toggled(self, checked):
+        """Draws the channels corrected for the delays of their inputs, or not (see input_delays)."""
+        self.state.correct_input_delays = bool(checked)
 
     def fir_correction_toggled(self, checked):
         """Toggle FIR frequency response correction on/off."""
