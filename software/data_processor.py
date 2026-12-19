@@ -510,7 +510,11 @@ class DataProcessor:
         the rest, a part of a sample (place_fraction, see _apply_board_stabilizer): so it is in place to a part of a
         sample, also when it is in the other channel mode (with a single-channel trigger board, the trigger can be half
         way between two of a two-channel board's samples: it was a sample off in every other event) and when its LVDS
-        delay moves a little. Not for an oversampling pair's boards, whose samples are interleaved as they are.
+        delay moves a little. The second board of an oversampling pair takes its LVDS delay to whole samples at the
+        full rate, as the oversampling calibration measured it: at the full rate it then has no part of a sample left,
+        and its samples interleave with the first board's as they are. When downsampling it has one, as any other
+        board (it was placed to whole samples as stored, so up to half of one off: the pair's average, drawn then, was
+        smeared).
         """
         state = self.state
         two = state.dotwochannel[board_idx]
@@ -536,10 +540,8 @@ class DataProcessor:
 
         lvds_rest = (8 * state.lvdstrigdelay[board_idx]
                      - 40 * state.downsamplefactor * lvds_coarse_words(state, board_idx))
+        if state.dooversample[board_idx]: lvds_rest = int(lvds_rest)  # (as the oversampling calibration has it)
         ext = (state.toff[board_idx] + lvds_rest) / scale  # (in samples as stored)
-        if state.dooversample[board_idx]:  # (whole places, each rounded, as the oversampling calibration has them)
-            ext_int = (state.toff[board_idx] + int(lvds_rest)) / scale
-            return int(math.floor(stored + 0.5) + per_clock * state.triggershift - math.floor(ext_int + 0.5))
         target = stored - ext
         trigger_board = state.noextboard
         if trigger_board != -1 and trigger_board != board_idx:

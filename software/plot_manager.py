@@ -70,7 +70,9 @@ def interleaved_trace(s, board_idx, xy_data, xydatainterleaved):
     board, triggered by the first or with it, has the same). At the full rate the two boards' samples alternate, at
     twice the rate (they are also kept in xydatainterleaved[board_idx]). When downsampling the two boards' samples are
     only half a full-rate sample apart, not half a sample as stored, so alternating them would draw a staircase: the
-    trace is then their average, at the time between them.
+    trace is then their average, at the time between them. The second board's samples are then also a part of a sample
+    as stored from the first board's (its time axis has that part, see DataProcessor._calculate_downsample_offset), so
+    its trace is taken at the first board's sample times.
     """
     li = board_idx * s.num_chan_per_board
     primary_x, primary_data = xy_data[li][0], xy_data[li][1]
@@ -82,7 +84,8 @@ def interleaved_trace(s, board_idx, xy_data, xydatainterleaved):
         xydatainterleaved[board_idx][1][0::2] = primary_data
         xydatainterleaved[board_idx][1][1::2] = secondary_data
         return xydatainterleaved[board_idx][0].copy(), xydatainterleaved[board_idx][1].copy()
-    return primary_x + 0.5 * half_sample, 0.5 * (primary_data + secondary_data)
+    secondary_x = xy_data[li + s.num_chan_per_board][0]
+    return primary_x + 0.5 * half_sample, 0.5 * (primary_data + np.interp(primary_x, secondary_x, secondary_data))
 
 
 # #############################################################################
