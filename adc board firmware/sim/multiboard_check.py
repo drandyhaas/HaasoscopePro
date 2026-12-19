@@ -80,14 +80,17 @@ def parse_sta(path):
 
 
 # --- scenarios
-def scenario(name, nboards=2, trigger_board=0, cable=1.0, cables=None, steps=None, model="slow", comp=1, tot=0,
+def scenario(name, nboards=2, trigger_board=0, cable=1.0, cables=None, steps=None, data=None, model="slow", comp=1, tot=0,
              sma=False, delay=0, ndata=6, ncal=3, falling=None, edges=None, merging=1, window=(20, 8)):
     """cable: the delay (ns) of every cable, for the clock and both trigger directions; or cables: per cable
-    (clk, fwd, bwd). steps: each board's LVDS phase steps. falling: each board's falling-edge capture bits (None: as
+    (clk, fwd, bwd). steps: each board's LVDS phase steps; data: where its samples are, in steps (as
+    HardwareController.board_data_steps; None: as the sweep after a PLL reset would have them, with the eye found where
+    the steps are, see data_steps). falling: each board's falling-edge capture bits (None: as
     the calibration decides). edges: the edges' times after board 0's clock edge (ns). window: the words taken and
     the trigger's position in them (as the software's expect_samples and triggerpos), enough for long cables."""
     if cables is None: cables = [(cable, cable, cable)] * (nboards - 1)
-    return dict(name=name, nboards=nboards, B=trigger_board, cables=cables, steps=steps or [0] * nboards, model=model,
+    return dict(name=name, nboards=nboards, B=trigger_board, cables=cables, steps=steps or [0] * nboards, data=data,
+                model=model,
                 comp=comp, tot=tot, sma=sma, delay=delay, ndata=ndata, ncal=ncal, falling=falling, edges=edges,
                 merging=merging, expect=window[0], triggerpos=window[1])
 
@@ -103,6 +106,8 @@ SCENARIOS = [
     scenario("2 boards, fast model, board 1 triggers", trigger_board=1, model="fast", cable=1.6),
     scenario("2 boards, phase steps", steps=[4, -3]),
     scenario("2 boards, board 1 triggers, phase steps", trigger_board=1, steps=[4, -3]),
+    # (board 0's eye found at -1, then 3 steps by hand; board 1's at 4, then 9 back: a whole bit back, 2 samples less)
+    scenario("2 boards, phase steps by hand", steps=[2, -5], data=[0, -6]),
     scenario("3 boards, board 0 triggers", nboards=3, cable=1.3),
     scenario("3 boards, board 1 triggers", nboards=3, trigger_board=1, cables=[(1.3,) * 3, (3.1,) * 3]),
     scenario("3 boards, board 2 triggers", nboards=3, trigger_board=2, cables=[(2.2,) * 3, (0.9,) * 3]),
@@ -202,7 +207,15 @@ def plusargs(sc, delays):
     import lvds_sync
     for i, s in enumerate(sc["steps"]):
         args.append(f"+step{i}={s * lvds_sync.PLL_STEP_NS}")
+    for i, d in enumerate(data_steps(sc)):
+        args.append(f"+data{i}={d * lvds_sync.PLL_STEP_NS}")
     return args
+
+
+def data_steps(sc):
+    """Where each board's samples are, in steps (see scenario)."""
+    import lvds_sync
+    return sc["data"] if sc["data"] is not None else [lvds_sync.reset_data_steps(s)[0] for s in sc["steps"]]
 
 
 def run_sim(sc, delays, lines, tag):
@@ -266,7 +279,8 @@ def calibrate(sc, delays, falling, rng, tag):
 
 def edge_positions(sc, items, lvdstrigdelay):
     """Where each event's edge crosses the trigger threshold in each board's trace as the software draws it (in
-    samples), with the given LVDS delays (as the firmware had them too, see plan_data), through its DataProcessor."""
+    samples), with the given LVDS delays (as the firmware had them too, see plan_data), through its DataProcessor: its
+    place in the trace, and the part of a sample a board's time axis is moved by (place_fraction)."""
     from scope_state import ScopeState
     from data_processor import DataProcessor
     B, n = sc["B"], sc["nboards"]
@@ -306,7 +320,8 @@ def edge_positions(sc, items, lvdstrigdelay):
             ks = [k for k in range(1, len(y)) if y[k - 1] <= thresh < y[k]]
             if not ks: pos[b] = None; continue
             k = ks[-1]
-            pos[b] = (k - 1 + (thresh - y[k - 1]) / (y[k] - y[k - 1])) * m  # (in samples at the full rate)
+            pos[b] = (k - 1 + (thresh - y[k - 1]) / (y[k] - y[k - 1])
+                      + dp.place_fraction.get(b, 0.0)) * m  # (in samples at the full rate)
         results.append(pos)
     return results
 
@@ -327,7 +342,8 @@ def run_scenario(idx, sc, delays, quiet=False):
     delays needed) and with the calibrated ones (to see the result). Returns (log lines, ok, fit rows)."""
     import lvds_sync
     rng = random.Random(idx + 1)
-    log, fit, ok = [f"=== {sc['name']}: model {sc['model']}, cables {sc['cables']}, steps {sc['steps']}"], [], True
+    log, fit, ok = [f"=== {sc['name']}: model {sc['model']}, cables {sc['cables']}, steps {sc['steps']}, "
+                    f"samples at {data_steps(sc)}"], [], True
     n, B = sc["nboards"], sc["B"]
     falling = [list(x) for x in sc["falling"]] if sc["falling"] else [[0, 0] for _ in range(n)]
     for attempt in range(3):  # (again, with the capture edges the calibration chose)
@@ -360,14 +376,18 @@ def run_scenario(idx, sc, delays, quiet=False):
         if E == B: continue
         hs = lvds_sync.hops(B, E)
         if all(h in hops for h in hs):
-            L[E] = lvds_sync.board_delay([lvds_sync.hop_delay(hops[h][0], hops[h][1], hops[h][2], sc["steps"][h[0]],
-                                                              sc["steps"][h[1]]) for h in hs])
+            L[E] = (lvds_sync.board_delay([lvds_sync.hop_delay(hops[h][0], hops[h][1], hops[h][2], sc["steps"][h[0]],
+                                                               sc["steps"][h[1]]) for h in hs])
+                    + lvds_sync.phase_delay(data_steps(sc)[B], data_steps(sc)[E]))
     # the delays needed (data without delays), per board and per hop
     need, spread = hop_truths(sc, edge_positions(sc, run_sim(sc, delays, plan_data(sc, falling, rng, {}), f"{idx}_d0"), {}))
+    # (as if the samples were where the steps are: the hop is what the phase detectors see, phase_delay the rest)
+    s, d = sc["steps"], data_steps(sc)
     for (P, E), (rt, catch, forward, truephase, fall) in hops.items():
         if P in need and E in need:
             fit.append(dict(model=sc["model"], forward=forward, rt=rt, catch=catch, phase=truephase, falling=fall,
-                            need_ns=(need[E] - need[P]) * 0.3125, sP=sc["steps"][P], sE=sc["steps"][E]))
+                            need_ns=(need[E] - need[P]) * 0.3125 - (d[E] - d[P] - s[E] + s[P]) * lvds_sync.PLL_STEP_NS,
+                            sP=s[P], sE=s[E]))
     # and the result
     pos = edge_positions(sc, run_sim(sc, delays, plan_data(sc, falling, rng, L), f"{idx}_d1"), L)
     for E in range(n):
@@ -376,7 +396,8 @@ def run_scenario(idx, sc, delays, quiet=False):
         if not offs or E not in need:
             log.append(f"  board {E}: no edges"); ok = False; continue
         # What the calibration can do: per hop, the phase detectors' resolution (half a tick at the end of each of
-        # the two measurements that isn't in step with the board's clock: up to 0.625 ns) and lvds_sync's constants
+        # the two measurements that isn't in step with the board's clock: up to 0.625 ns; the software averages it
+        # out over positions of the phase detectors' clock, which this calibration doesn't) and lvds_sync's constants
         # (the slow and fast timing models differ from them by up to 0.2 ns, and a little more for the FPGA's paths
         # placed freely); and a sample as stored. Skew between a cable's trigger pairs puts it off by half of it
         # (expect), which the echo can't see.
@@ -397,6 +418,9 @@ def run_scenario(idx, sc, delays, quiet=False):
 
 def run(software, names, workers=6, fitonly=False):
     sys.path.insert(0, os.path.abspath(software))
+    import lvds_sync
+    # (the simulated boards are the model the constants are fit to: they have none of what the real boards add)
+    lvds_sync.HOP_BOARD_NS = {True: 0.0, False: 0.0}
     from concurrent.futures import ThreadPoolExecutor
     delays = json.load(open(DELAYS_FILE))
     scs = [(i, sc) for i, sc in enumerate(SCENARIOS if not fitonly else FIT_SCENARIOS)
@@ -414,25 +438,24 @@ def run(software, names, workers=6, fitonly=False):
 def fit_constants(fits):
     """The constants of lvds_sync's formulas that fit the simulation best, per model and direction."""
     import lvds_sync
-    print("--- fit: per hop, the delay needed (ns) less round trip/2 + catch/2 - step term, and catch - wait")
+    print("--- fit: per hop, the delay needed (ns) less round trip/2 + catch/2, and catch - wait")
     for model in ("slow", "fast"):
         for forward in (True, False):
             rows = [f for f in fits if f["model"] == model and f["forward"] == forward]
             if not rows: continue
-            ks = [f["need_ns"] - (f["rt"] + f["catch"]) * lvds_sync.PD_TICK_NS / 2
-                  - (f["sP"] - f["sE"]) * lvds_sync.PLL_STEP_NS for f in rows]
+            ks = [f["need_ns"] - (f["rt"] + f["catch"]) * lvds_sync.PD_TICK_NS / 2 for f in rows]
             # the wait from the arrival to the capturing clock edge, and to the edge the echo goes out on (the next)
             cw = []
             for f in rows:
                 wait = (12.5 - f["phase"]) % 12.5 if not f["falling"] else (6.25 - f["phase"]) % 12.5 + 6.25
                 cw.append(f["catch"] * lvds_sync.PD_TICK_NS - wait)
-            # (and, as a check of the step term, its coefficient fitted too: it should be about 1)
-            x = np.array([(f["sP"] - f["sE"]) * lvds_sync.PLL_STEP_NS for f in rows])
-            y = np.array([f["need_ns"] - (f["rt"] + f["catch"]) * lvds_sync.PD_TICK_NS / 2 for f in rows])
-            slope = np.polyfit(x, y, 1)[0] if np.ptp(x) > 0 else float("nan")
+            # (and, as a check that the delay needed moves with the boards' phase steps just as the measurements do,
+            # its slope against the difference of the steps: it should be about 0)
+            x = np.array([(f["sE"] - f["sP"]) * lvds_sync.PLL_STEP_NS for f in rows])
+            slope = np.polyfit(x, np.array(ks), 1)[0] if np.ptp(x) > 0 else float("nan")
             print(f"  {model} {'forward ' if forward else 'backward'}: hop constant {np.mean(ks):7.3f} ns "
                   f"(from {min(ks):.3f} to {max(ks):.3f}, {len(ks)} hops); catch constant {np.mean(cw):7.3f} ns "
-                  f"(from {min(cw):.3f} to {max(cw):.3f}); step term's coefficient {slope:.2f}")
+                  f"(from {min(cw):.3f} to {max(cw):.3f}); slope against the steps {slope:.2f}")
 
 
 if __name__ == "__main__":

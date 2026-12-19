@@ -351,6 +351,15 @@ def readout_lengths(state, tot, coarse):
 # The RAM's 1024 words, less the 3 the board writes after the time over threshold before it has fired
 RAM_WORDS_USABLE = 1021
 
+# How much later (in samples at the full rate, 312.5 ps) a two-channel board's samples, of either channel, are than the
+# single-channel ones it would have in their place. Measured on two boards, each in two-channel mode triggered by the
+# other one in single-channel mode, the other way round, and both in two-channel mode: 1.13 on a v1.24 board, 0.87 on a
+# v1.10 one, the means over 600 events. (Not the medians: a two-channel board's edge is too fast for its 1.6 GS/s, so
+# interpolating between the two samples around it puts its crossing near their middle wherever it was between them;
+# with a single-channel trigger board, the medians differ by 0.3 ns with the trigger's bus, whose odd or even says
+# which half of that gap the edge was in. The mean over events, with the edge anywhere, is not affected.)
+TWO_CHANNEL_DELAY = 1.0
+
 
 def readout_fits(preoffset, tot):
     """Whether an event with this readout offset and time over threshold fits in the board's RAM (see
@@ -379,6 +388,13 @@ class DataProcessor:
         self.state = state
         self.nsubsamples = 50  # 10*4 (clks) + 8 (strs) + 2 (beef)
         self.lastclk = -1
+        # per externally triggered board: the part of a sample by which it is drawn later than moving its samples by
+        # whole places puts it (_calculate_downsample_offset), which _apply_board_stabilizer moves its time axis by
+        self.place_fraction = {}
+        # per self-triggering board: how much further back (in samples at the full rate) rounding its trigger position
+        # to a whole sample placed it; the boards it triggers are placed back by as much, so that the shift its trigger
+        # stabilizer gives them all takes it out of each
+        self.trigger_rest = {}
 
     def process_board_data(self, data, board_idx, xy_data_array):
         """
@@ -484,6 +500,17 @@ class DataProcessor:
         The trigger time is worked out in samples of the channel at the full rate, converted to samples as stored by
         dividing by the downsample factor, and only then rounded: rounding first, or adding the bus in samples as
         stored, made the trace jump by up to 5 samples from event to event when downsampling.
+        A board triggered by another one has the trigger board's sample_triggered and triggerphase (see
+        process_board_data), which are in the trigger board's channel mode; and a two-channel board's samples, of either
+        channel, are TWO_CHANNEL_DELAY later than the single-channel ones it would have in their place. It is placed
+        where the trigger board was, in time, the trigger board's own rounding included (the trigger stabilizer takes
+        it out of both), less its trigger time offset (toff, in samples at the full rate) and the part of its LVDS
+        trigger delay (8 samples at the full rate per unit) that the firmware's whole words leave (lvds_coarse_words;
+        the firmware moves whole words in both channel modes). Its samples move by whole places, and its time axis by
+        the rest, a part of a sample (place_fraction, see _apply_board_stabilizer): so it is in place to a part of a
+        sample, also when it is in the other channel mode (with a single-channel trigger board, the trigger can be half
+        way between two of a two-channel board's samples: it was a sample off in every other event) and when its LVDS
+        delay moves a little. Not for an oversampling pair's boards, whose samples are interleaved as they are.
         """
         state = self.state
         two = state.dotwochannel[board_idx]
@@ -491,24 +518,35 @@ class DataProcessor:
         per_clock = 10 * per_slot
         merging = state.downsamplemerging_board[board_idx]  # this board's (single- and two-channel boards can differ)
         clock = (state.downsamplemergingcounter[board_idx] - 1) % merging
-        in_window = per_slot * sample_triggered + (triggerphase // 2 if two else triggerphase)  # at the full rate
+        # the trigger's time in the window, in samples at the full rate (of a single-channel board), from the trigger
+        # board's channel mode; and in samples of this board's channel(s), at the full rate
+        source = state.noextboard if state.doexttrig[board_idx] and state.noextboard != -1 else board_idx
+        if state.dotwochannel[source]:
+            at = 4 * sample_triggered + 2 * (triggerphase // 2) + TWO_CHANNEL_DELAY
+        else:
+            at = 4 * sample_triggered + triggerphase
+        in_window = (at - TWO_CHANNEL_DELAY) / 2 if two else at
         stored = per_clock * clock / merging + in_window / state.downsamplefactor
-        offset = math.floor(stored + 0.5) + per_clock * state.triggershift
+        scale = (2 if two else 1) * state.downsamplefactor  # samples at the full rate per sample as stored
+        self.place_fraction[board_idx] = 0.0
+        if not state.doexttrig[board_idx]:
+            whole = math.floor(stored + 0.5)
+            self.trigger_rest[board_idx] = (whole - stored) * scale  # (how much further back, at the full rate)
+            return int(whole + per_clock * state.triggershift)
 
-        if state.doexttrig[board_idx]:
-            factor = 2 if state.dotwochannel[board_idx] else 1
-            # The board's trigger time offset (toff, in samples at the full rate) and the part of its LVDS trigger delay
-            # (8 samples at the full rate per unit) that the firmware's whole words leave (lvds_coarse_words), in
-            # samples of the channel as stored: rounded once, to the nearest sample. (Each was rounded down before, so
-            # when downsampling the board sat up to two samples off. The firmware moves whole words in both channel
-            # modes: taking it as pairs of words in two-channel mode put such a board a word off when it moves an odd
-            # number.)
-            lvds_rest = (8 * state.lvdstrigdelay[board_idx]
-                         - 40 * state.downsamplefactor * lvds_coarse_words(state, board_idx))
-            ext_offset = (state.toff[board_idx] + int(lvds_rest)) / state.downsamplefactor / factor
-            offset -= math.floor(ext_offset + 0.5)
-
-        return int(offset)
+        lvds_rest = (8 * state.lvdstrigdelay[board_idx]
+                     - 40 * state.downsamplefactor * lvds_coarse_words(state, board_idx))
+        ext = (state.toff[board_idx] + lvds_rest) / scale  # (in samples as stored)
+        if state.dooversample[board_idx]:  # (whole places, each rounded, as the oversampling calibration has them)
+            ext_int = (state.toff[board_idx] + int(lvds_rest)) / scale
+            return int(math.floor(stored + 0.5) + per_clock * state.triggershift - math.floor(ext_int + 0.5))
+        target = stored - ext
+        trigger_board = state.noextboard
+        if trigger_board != -1 and trigger_board != board_idx:
+            target += self.trigger_rest.get(trigger_board, 0.0) / scale
+        whole = math.floor(target + 0.5)
+        self.place_fraction[board_idx] = whole - target  # (drawn later by this, in samples as stored)
+        return int(whole + per_clock * state.triggershift)
 
     def _apply_lpf(self, board_idx, xy_data_array):
         """Applies a digital low-pass filter if configured."""
@@ -537,9 +575,11 @@ class DataProcessor:
         board takes that board's shift for this event (boards are processed self-triggering board first).
         The shift is worked out afresh for every event, from the plain time axis: an event without a crossing near the
         line, e.g. one the Auto mode forced, is drawn unshifted, not with the last event's shift.
+        An externally triggered board's axis also moves by the part of a sample that moving its samples by whole places
+        leaves (see _calculate_downsample_offset), stabilizer or not.
           s.totdistcorr[b]: the shift on board b's time axis now, in the axis' units (a two-channel board's axis is
                             drawn doubled, so there it is half the shift in time)
-          s.distcorr[b]:    the shift in time this event (in the display's time units), or None
+          s.distcorr[b]:    the stabilizer's shift in time this event (in the display's time units), or None
         """
         s = self.state
         nchan = s.num_chan_per_board
@@ -550,7 +590,10 @@ class DataProcessor:
                 xy_data_array[board_idx * nchan + i][0] += s.totdistcorr[board_idx]
             s.totdistcorr[board_idx] = 0
         s.distcorr[board_idx] = None
+        # (later by the part of a sample: back by minus that, in the axis' units, a sample's place per sample)
+        lvds_shift = -self.place_fraction.get(board_idx, 0.0) * s.downsamplefactor / s.nsunits / s.samplerate
         if not s.trig_stabilizer_enabled:
+            self._shift_board_axis(board_idx, xy_data_array, lvds_shift)
             return
         axis_scale = 2 if s.dotwochannel[board_idx] else 1  # time per unit of this board's axis, in display units
 
@@ -588,9 +631,15 @@ class DataProcessor:
 
         if shift is not None:
             s.distcorr[board_idx] = shift
-            s.totdistcorr[board_idx] = shift / axis_scale
-            for i in range(nchan):
-                xy_data_array[board_idx * nchan + i][0] -= s.totdistcorr[board_idx]
+        self._shift_board_axis(board_idx, xy_data_array, (shift / axis_scale if shift is not None else 0) + lvds_shift)
+
+    def _shift_board_axis(self, board_idx, xy_data_array, shift):
+        """Moves a board's time axis back by shift (in the axis' units) from the plain one, as s.totdistcorr says."""
+        s = self.state
+        s.totdistcorr[board_idx] = shift
+        if shift:
+            for i in range(s.num_chan_per_board):
+                xy_data_array[board_idx * s.num_chan_per_board + i][0] -= shift
 
     @staticmethod
     def _calculate_duty_cycle(y_data, threshold):
