@@ -6,7 +6,10 @@ placement of externally triggered boards, on synthetic data: no hardware and no 
   autocal     the oversample alignment leaves a pair that is already aligned as it is, at the full rate; it doesn't
               start when downsampling (where it would set a wrong fine delay), and stops if the time base changes
   interleave  at the full rate the pair's samples alternate, half a full-rate sample apart, on the first board's
-              time axis (with the board stabilizer's shift); when downsampling the trace is the pair's average
+              time axis (with the board stabilizer's shift); when downsampling the trace is the pair's average, also
+              when the second board's time axis is a part of a sample from the first's
+  pairplace   the pair's second board is placed at the full rate exactly as before (the oversampling calibration
+              sets it up so), and when downsampling to a part of a sample, not to whole samples as stored
   lvds        an externally triggered board is placed where its LVDS trigger delay and trigger time offset say, to
               half a sample, in both channel modes and at every downsample factor; at the full rate a single-channel
               board is placed exactly as before
@@ -126,6 +129,13 @@ def test_interleave():
         true_t = x + shift + (D - 1) / 2 * T
         amp = np.sin(np.pi * f * D * T) / (D * np.sin(np.pi * f * T)) if D > 1 else 1.0  # (the averaging)
         err = np.sqrt(np.mean((y[100:-100] - amp * sine(true_t[100:-100])) ** 2))
+        if D > 1:
+            # the second board placed a part of a sample (0.37 of one as stored) later: its time axis is that much
+            # later, and its samples were taken that much later too
+            xy[2][0] = xy[0][0] + 0.37 * step
+            xy[2][1] = stored(sine, D, T / 2 + 0.37 * D * T)
+            x2, y2 = interleaved_trace(s, 0, xy, inter)
+            err = max(err, np.sqrt(np.mean((y2[100:-100] - amp * sine(true_t[100:-100])) ** 2)))
         if D == 1:
             good = (len(x) == 2 * NSAMP and np.allclose(x[0::2], xy[0][0]) and np.allclose(np.diff(x), T / 2)
                     and err < 1e-9)
@@ -195,6 +205,40 @@ def test_lvds():
     check("lvds: at the full rate a single-channel board is placed exactly as before", same_fullrate)
 
 
+def test_pairplace():
+    rng = np.random.default_rng(7)
+    same, exact, worst_frac = True, True, 0.0
+    for D, merging in ((1, 1), (2, 2), (4, 4), (8, 8), (20, 20), (40, 40), (80, 40)):
+        s = pair_state(D)
+        s.noextboard = 0
+        s.downsamplemerging_board = [merging, merging]
+        dp = DataProcessor(s)
+        for _ in range(300):
+            s.downsamplemergingcounter = [int(rng.integers(0, merging + 1)), int(rng.integers(0, merging + 1))]
+            s.toff = [100, int(rng.integers(80, 120))]
+            s.lvdstrigdelay = [0, float(rng.choice(np.arange(0, 80.01, 0.25) - 6.4))]
+            st, ph = int(rng.integers(0, 20)), int(rng.integers(0, 4))
+            whole0 = dp._calculate_downsample_offset(st, ph, 0)
+            whole1 = dp._calculate_downsample_offset(st, ph, 1)
+            frac = dp.place_fraction[1]
+            # the trigger's place in each board's samples as stored, and where board 1 should go: that less its
+            # trigger time offset and LVDS delay (to whole full-rate samples), with board 0's rounding taken out (and
+            # all boards later by the trigger shift, in clocks of 40 samples)
+            at = 4 * st + ph
+            later = 40 * s.triggershift
+            stored_b = [40 * ((c - 1) % merging) / merging + at / D for c in s.downsamplemergingcounter]
+            lvds_rest = int(8 * s.lvdstrigdelay[1] - 40 * D * lvds_coarse_words(s, 1))
+            want = stored_b[1] - (s.toff[1] + lvds_rest) / D + (np.floor(stored_b[0] + 0.5) - stored_b[0]) + later
+            exact = exact and abs((whole1 - frac) - want) < 1e-9 and abs(frac) <= 0.5 + 1e-9
+            worst_frac = max(worst_frac, abs(frac))
+            if D == 1:  # as before: whole places, each rounded, and no part of a sample
+                old = int(np.floor(stored_b[1] + 0.5) + later - np.floor((s.toff[1] + lvds_rest) / D + 0.5))
+                same = same and whole1 == old and frac == 0 and whole0 == int(np.floor(stored_b[0] + 0.5)) + later
+    check("pairplace: at the full rate the pair's second board is placed exactly as before", same)
+    check("pairplace: when downsampling it is placed to a part of a sample (its time axis takes the rest)", exact,
+          f"largest part of a sample {worst_frac:.3f}")
+
+
 def test_gain():
     rng = np.random.default_rng(4)
     detail, ok = [], True
@@ -222,7 +266,7 @@ def test_gain():
 
 
 if __name__ == "__main__":
-    for t in (test_autocal, test_interleave, test_lvds, test_gain):
+    for t in (test_autocal, test_interleave, test_lvds, test_pairplace, test_gain):
         t()
     print(f"{sum(results)}/{len(results)} checks pass")
     sys.exit(0 if all(results) else 1)
