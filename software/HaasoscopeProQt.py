@@ -5,7 +5,6 @@ import os
 import time
 import argparse
 import traceback
-import ftd2xx
 from PyQt5.QtWidgets import QApplication
 from PyQt5.QtGui import QIcon
 from PyQt5.QtCore import Qt
@@ -14,6 +13,7 @@ from PyQt5.QtCore import Qt
 from main_window import MainWindow
 from utils import oldbytes
 from usbs import connectdevices, orderusbs, tellfirstandlast, version, connect_socket_devices
+from usbs import ftd2xx  # (the ftd2xx package, or a stand-in if the FTDI driver isn't installed)
 from board import clkout_ena
 from utils import get_pwd
 
@@ -66,7 +66,8 @@ if __name__ == '__main__':
                              'Can be specified multiple times for multi-board simulation. '
                              'Example: --socket localhost:9999 --socket localhost:10000')
     parser.add_argument('--max-devices', type=int, default=100, metavar='N',
-                        help='Maximum number of devices to connect (default: 100)')
+                        help='Maximum number of devices to connect (default: 100); 0 to use only dummy boards '
+                             '(--socket) and not look for USB boards at all')
     parser.add_argument('--testing', action='store_true',
                         help='Enable testing mode (disables dynamic status bar updates for stable screenshots)')
     parser.add_argument('--usb3', action='store_true',
@@ -84,8 +85,10 @@ if __name__ == '__main__':
                 ('FT60X', 'Haasoscope USB3'),
                 ('FT60X', 'FTDI SuperSpeed-FIFO Bridge')))
             usbs = [usb]
-        else:
+        elif args.max_devices > 0:
             usbs = connectdevices(100)
+        else:
+            usbs = []
 
         if usbs:
             for b in range(len(usbs)):

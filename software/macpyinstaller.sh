@@ -1,8 +1,13 @@
+# Makes ../../HaasoscopePro_Mac/HaasoscopePro_Mac.zip. Run it from the software directory, with the packages of
+# requirements.txt and PyInstaller installed for $PYTHON (default: python3).
+set -e
+PYTHON="${PYTHON:-python3}"
+
 rm -rf build
 rm -rf dist
 
-python3 -m PyInstaller HaasoscopeProQt.py
-python3 -m PyInstaller dummy_scope/dummy_server.py
+"$PYTHON" -m PyInstaller HaasoscopeProQt.py
+"$PYTHON" -m PyInstaller dummy_scope/dummy_server.py
 
 rm -rf ../../HaasoscopePro_Mac
 mkdir ../../HaasoscopePro_Mac
@@ -16,6 +21,7 @@ mv dist/dummy_server/dummy_server ../../HaasoscopePro_Mac/Mac_HaasoscopeProQt/
 
 cp *.ui ../../HaasoscopePro_Mac/Mac_HaasoscopeProQt/
 cp icon.png ../../HaasoscopePro_Mac/Mac_HaasoscopeProQt/
+cp haasoscope.fir ../../HaasoscopePro_Mac/Mac_HaasoscopeProQt/
 cp libftd2xx.dylib ../../HaasoscopePro_Mac/Mac_HaasoscopeProQt/
 
 rm -rf build

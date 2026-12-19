@@ -35,7 +35,7 @@ from SCPIsocket import DataSocket
 from board import setupboard
 from utils import get_pwd
 from dummy_scope.USB_Socket import UsbSocketAdapter
-import ftd2xx
+from usbs import ftd2xx  # (the ftd2xx package, or a stand-in if the FTDI driver isn't installed)
 
 pwd = get_pwd()
 print(f"Current dir is {pwd}")
@@ -60,7 +60,7 @@ class MainWindow(TemplateBaseClass):
         self.state = ScopeState(num_boards=len(usbs), num_chan_per_board=2)
         self.state.testing_mode = testing_mode
         self.state.using_usb3 = using_usb3
-        print(f"Haasoscope Pro Software Version: {self.state.softwareversion:.2f}")
+        print(f"Haasoscope Pro Software Version: {self.state.softwareversion}")
         self.controller = HardwareController(usbs, self.state)
         self.processor = DataProcessor(self.state)
         self.recorder = DataRecorder(self.state)
@@ -138,6 +138,7 @@ class MainWindow(TemplateBaseClass):
         self.status_timer.timeout.connect(self.update_status_bar)
         self.fan_timer = QtCore.QTimer()
         self.fan_timer.timeout.connect(self.periodic_hardware_check)
+        self.firmware_operation_in_progress = False  # (see run_firmware_operation)
 
         # 7. Run the main initialization and hardware setup sequence
         if self.state.num_board > 0:
@@ -145,7 +146,8 @@ class MainWindow(TemplateBaseClass):
                 setup_good = self.controller.setup_all_boards()
             except:
                 setup_good = False
-            if setup_good:
+            newer = self.boards_with_newer_firmware()
+            if setup_good and not newer:
                 self.controller.send_trigger_info_all()
                 self.ui.ToffBox.setValue(self.state.toff[self.state.activeboard])
                 #self.ui.resampBox.setValue(self.state.doresamp)
@@ -166,6 +168,13 @@ class MainWindow(TemplateBaseClass):
 
                 self.dostartstop()  # Start acquisition
                 self.setup_successful = True
+            elif newer:
+                # Boards with newer firmware than this software works with: offer the newer software, or to install
+                # this software's firmware on them (a downgrade), but only if every board was set up completely
+                can_install = setup_good and all(self.controller.setup_complete[b] for b in newer)
+                self.offer_firmware_downgrade(newer, can_install)
+                self.closeEvent(None)
+                sys.exit(-1)
             else:
                 # This block runs if setup_all_boards fails for any reason.
                 title = "Board Setup Failed"
@@ -188,16 +197,21 @@ class MainWindow(TemplateBaseClass):
                     self.ui.trigger_delay_box.setEnabled(False)
                     self.ui.trigger_holdoff_box.setEnabled(False)
                     print("Warning: Firmware v30+ needed for trigger delay and holdoff, disabling control.")
+                # Offer boards with older firmware the one this software comes with (once the window is shown)
+                QtCore.QTimer.singleShot(1000, self.offer_firmware_update)
 
         else:  # Handle the case where no boards were found
             print("WARNING: No Haasoscope Pro boards found. Running in offline mode.")
             self.ui.runButton.setEnabled(False)
             self.ui.statusBar.showMessage("No hardware detected. Connect a device and restart.")
             self.setup_successful = False
+            from usbs import FTD2XX_ERROR
+            driver_note = ("\n\nThe FTDI D2XX driver is not installed, so boards can't be found: install it as described "
+                           "in the README (Quick start, step 2)." if FTD2XX_ERROR else "")
             QMessageBox.warning(self, "Hardware Not Found",
                                 "No Haasoscope Pro boards were detected.\n\n"
                                 "The application is running in a disconnected state. "
-                                "Please connect a device and restart the program to continue.")
+                                "Please connect a device and restart the program to continue." + driver_note)
 
         self.last_time = time.time()
         self.fps = None
@@ -223,7 +237,8 @@ class MainWindow(TemplateBaseClass):
         self.update_checker.check_for_updates()
 
         # Load default FIR calibration file at startup (if it exists)
-        default_fir_path = os.path.join(os.path.dirname(__file__), "haasoscope.fir")
+        # (in the application's directory: in a packaged build, __file__ is inside its library folder)
+        default_fir_path = os.path.join(pwd, "haasoscope.fir")
         if os.path.exists(default_fir_path) and self.state.num_board>0:
             # Load without enabling corrections and without showing dialogs
             load_fir_filter(self, self.state, self.ui, filename=default_fir_path,
@@ -235,8 +250,9 @@ class MainWindow(TemplateBaseClass):
         self.ui.rollingButton.setChecked(bool(self.state.isrolling))
         self.ui.rollingButton.setText(" Auto " if self.state.isrolling else " Normal ")
         self.ui.runButton.setText(" Run ")
-        self.controller.update_fan() # update fan once right away
-        self.fan_timer.start(10031) # every 10 seconds or so afterwares
+        if not self.firmware_operation_in_progress:  # (it can run during the startup firmware offer's flashing)
+            self.controller.update_fan() # update fan once right away
+            self.fan_timer.start(10031) # every 10 seconds or so afterwares
         self.ui.actionPan_and_zoom.setChecked(False)
         self.plot_manager.set_pan_and_zoom(False)
         self.ui.linewidthBox.setValue(self.state.line_width)
@@ -2486,7 +2502,7 @@ class MainWindow(TemplateBaseClass):
 
     def about_dialog(self):
         QMessageBox.about(self, "Haasoscope Pro Qt",
-                          f"A PyQt5 application for the Haasoscope Pro\n\nVersion {self.state.softwareversion:.2f}")
+                          f"A PyQt5 application for the Haasoscope Pro\n\nVersion {self.state.softwareversion}")
 
     def take_screenshot(self):
         if not hasattr(self, 'screenshot_dir') or self.screenshot_dir is None:
@@ -2558,39 +2574,162 @@ class MainWindow(TemplateBaseClass):
         from PyQt5.QtCore import Qt
 
         board = self.state.activeboard
-        reply = QMessageBox.question(self, 'Confirmation', f'Update firmware on board {board} with firmware {self.state.firmwareversion[board]}.{self.state.firmwareversion_minor[board]}\nto the one in this software?',
+        reply = QMessageBox.question(self, 'Confirmation', f'Update firmware on board {board} with firmware {self.firmware_name(board)}\nto the one in this software (firmware {self.state.firmware_in_software})?',
                                      QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if reply == QMessageBox.No: return
+        self.update_firmware_on_boards([board])
+
+    def update_firmware_on_boards(self, boards):
+        """Writes the firmware this software comes with to the boards' flash, one board after the other (stopping at the
+        first that fails), with a progress dialog, then says how it went. After a successful update the board loads the
+        new firmware (see HardwareController.update_firmware), and acquisition stays off until the program is
+        restarted."""
         if not self.state.paused: self.dostartstop()  # Pause
 
         # Prepare boards: disable rolling and set all to external trigger to prevent lvdsout_trig generation
         self._prepare_boards_for_firmware_operation()
 
-        # Create progress dialog
-        progress = QProgressDialog("Starting firmware update...", None, 0, 100, self)
-        progress.setWindowTitle("Firmware Update")
-        progress.setWindowModality(Qt.WindowModal)
-        progress.setMinimumDuration(0)
-        progress.setCancelButton(None)  # No cancel button
-        progress.show()
+        results = []
+        self.run_firmware_operation(lambda: self._update_firmware_loop(boards, results))
+        updated = sum(1 for ok, _ in results if ok)
+        results = [message for _, message in results]
+        if updated: self.ui.runButton.setEnabled(False)
+        QMessageBox.information(self, "Firmware Update", "\n".join(results))
 
-        def progress_callback(label, value, maximum):
-            progress.setLabelText(label)
-            progress.setValue(value)
-            QtWidgets.QApplication.processEvents()  # Allow UI to update
+    def run_firmware_operation(self, operation):
+        """Runs operation(), which writes or reads boards' flash memory, with everything else that talks to the boards
+        held off: the periodic fan and LVDS check, and the startup fan reading. (The progress dialog's processEvents
+        would otherwise run them in between the flash commands, which garbles both, and can wait for ever on a board
+        that isn't set up.)"""
+        fan_timer_was_active = self.fan_timer.isActive()
+        self.fan_timer.stop()
+        self.firmware_operation_in_progress = True
+        try:
+            return operation()
+        finally:
+            self.firmware_operation_in_progress = False
+            if fan_timer_was_active: self.fan_timer.start(10031)
 
-        success, message = self.controller.update_firmware(board, progress_callback=progress_callback)
+    def _update_firmware_loop(self, boards, results):
+        """Updates the boards one after the other, appending (success, message) to results; stops at a failure."""
+        from PyQt5.QtWidgets import QProgressDialog
+        from PyQt5.QtCore import Qt
+        for n, board in enumerate(boards):
+            # Create progress dialog
+            title = "Firmware Update" + (f" (board {board}, {n + 1} of {len(boards)})" if len(boards) > 1 else "")
+            progress = QProgressDialog("Starting firmware update...", None, 0, 100, self)
+            progress.setWindowTitle(title)
+            progress.setWindowModality(Qt.WindowModal)
+            progress.setMinimumDuration(0)
+            progress.setCancelButton(None)  # No cancel button
+            progress.show()
 
-        progress.close()
-        QMessageBox.information(self, "Firmware Update", message)
-        if success: self.ui.runButton.setEnabled(False)
+            def progress_callback(label, value, maximum):
+                progress.setLabelText(label)
+                progress.setValue(value)
+                QtWidgets.QApplication.processEvents()  # Allow UI to update
+
+            success, message = self.controller.update_firmware(board, progress_callback=progress_callback)
+            progress.close()
+            results.append((success, f"Board {board}: {message}" if len(boards) > 1 else message))
+            if not success:
+                break
+
+    # A file listing the firmware versions whose update the user chose to skip
+    FIRMWARE_SKIP_FILE = os.path.join(os.path.expanduser("~"), ".haasoscope_pro_firmware_skip")
+
+    def firmware_name(self, board):
+        """A board's firmware version as text: e.g. "33", or "32.3" for the firmware that still had minor versions."""
+        version, minor = self.state.firmwareversion[board], self.state.firmwareversion_minor[board]
+        return f"{version}.{minor}" if minor > 0 else f"{version}"
+
+    def offer_firmware_update(self):
+        """At startup: if any board has older firmware than the one this software works with and comes with
+        (state.firmware_in_software), offers to update it now, later (asked again at the next start), or never for this
+        version. Only the (major) version counts: software 33.x works with firmware 33. Dummy boards (version 1000000
+        and up) are left out. (For boards with newer firmware, see offer_firmware_downgrade.)"""
+        s = self.state
+        bundled = s.firmware_in_software
+        older = [b for b in range(s.num_board) if 0 <= s.firmwareversion[b] < bundled]
+        if not older:
+            return
+        try:
+            with open(self.FIRMWARE_SKIP_FILE) as f:
+                skipped = str(bundled) in [line.strip() for line in f]
+        except OSError:
+            skipped = False
+        if skipped:
+            print(f"Firmware {bundled} could be installed on board(s) {older}, but you chose to skip it "
+                  f"(delete {self.FIRMWARE_SKIP_FILE} to be asked again).")
+            return
+
+        boards = "\n".join(f"Board {b}: firmware {self.firmware_name(b)}" for b in older)
+        msg = QMessageBox(self)
+        msg.setIcon(QMessageBox.Information)
+        msg.setWindowTitle("Firmware Update Available")
+        msg.setText(f"This software comes with firmware {bundled}, which is newer than the firmware on "
+                    f"{'this board' if len(older) == 1 else 'these boards'}:\n\n{boards}")
+        msg.setInformativeText("Update now? This takes a few minutes per board. Don't unplug the boards meanwhile. "
+                               "Afterwards, restart this program (and power-cycle boards whose firmware was older "
+                               "than 29).\n\nYou can also do it later with the Update firmware menu item.")
+        update_button = msg.addButton("Update", QMessageBox.AcceptRole)
+        msg.addButton("Later", QMessageBox.RejectRole)
+        skip_button = msg.addButton("Skip this version", QMessageBox.DestructiveRole)
+        msg.exec_()
+        if msg.clickedButton() == update_button:
+            self.update_firmware_on_boards(older)
+        elif msg.clickedButton() == skip_button:
+            try:
+                with open(self.FIRMWARE_SKIP_FILE, "a") as f:
+                    f.write(f"{bundled}\n")
+            except OSError as e:
+                print(f"Could not save the skipped firmware version: {e}")
+
+    def boards_with_newer_firmware(self):
+        """The boards whose firmware is newer than the one this software works with (state.firmware_in_software).
+        Dummy boards (version 1000000 and up) are left out."""
+        s = self.state
+        return [b for b in range(s.num_board) if s.firmware_in_software < s.firmwareversion[b] < 1000000]
+
+    def offer_firmware_downgrade(self, newer, can_install):
+        """At startup, when the boards newer have newer firmware than this software works with: offers to get the newer
+        software, or, if can_install, to install this software's firmware on them (a downgrade). That is only offered
+        when every board was set up completely: writing the flash of a board whose setup had stopped early hung
+        partway, and the board could no longer start (until its firmware was written over JTAG)."""
+        s = self.state
+        bundled = s.firmware_in_software
+        boards = "\n".join(f"Board {b}: firmware {self.firmware_name(b)}" for b in newer)
+        msg = QMessageBox(self)
+        msg.setIcon(QMessageBox.Warning)
+        msg.setWindowTitle("Newer Firmware")
+        msg.setText(f"This software (version {s.softwareversion}) works with firmware {bundled}, but "
+                    f"{'this board has' if len(newer) == 1 else 'these boards have'} newer firmware:\n\n{boards}")
+        it = 'it' if len(newer) == 1 else 'them'
+        if can_install:
+            msg.setInformativeText(f"Usually it is better to get the newer software, which works with it. Or install "
+                                   f"firmware {bundled} on {it} (a downgrade, which takes a few minutes per board; "
+                                   f"don't unplug the boards meanwhile), and then restart this program.")
+        else:
+            msg.setInformativeText(f"Get the newer software, which works with it. (Installing firmware {bundled} on "
+                                   f"{it} is only offered when all boards could be set up completely, which didn't "
+                                   f"work this time: if you need it, check the USB power and connections, and restart "
+                                   f"this program.)")
+        download_button = msg.addButton("Get the newer software", QMessageBox.AcceptRole)
+        downgrade_button = msg.addButton(f"Install firmware {bundled}", QMessageBox.DestructiveRole) if can_install else None
+        msg.addButton("Quit", QMessageBox.RejectRole)
+        msg.exec_()
+        if downgrade_button is not None and msg.clickedButton() == downgrade_button:
+            self.update_firmware_on_boards(newer)
+        elif msg.clickedButton() == download_button:
+            import webbrowser
+            webbrowser.open("https://github.com/drandyhaas/HaasoscopePro/releases")
 
     def verify_firmware(self):
         from PyQt5.QtWidgets import QProgressDialog
         from PyQt5.QtCore import Qt
 
         board = self.state.activeboard
-        reply = QMessageBox.question(self, 'Confirmation', f'Verify firmware on board {board} with firmware {self.state.firmwareversion[board]}.{self.state.firmwareversion_minor[board]}\nmatches the one in this software?',
+        reply = QMessageBox.question(self, 'Confirmation', f'Verify firmware on board {board} with firmware {self.firmware_name(board)}\nmatches the one in this software (firmware {self.state.firmware_in_software})?',
                                      QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if reply == QMessageBox.No: return
         if not self.state.paused: self.dostartstop()  # Pause
@@ -2611,7 +2750,8 @@ class MainWindow(TemplateBaseClass):
             progress.setValue(value)
             QtWidgets.QApplication.processEvents()  # Allow UI to update
 
-        success, message = self.controller.update_firmware(board, verify_only=True, progress_callback=progress_callback)
+        success, message = self.run_firmware_operation(
+            lambda: self.controller.update_firmware(board, verify_only=True, progress_callback=progress_callback))
 
         progress.close()
         QMessageBox.information(self, "Firmware Verify", message)
@@ -3665,6 +3805,7 @@ class MainWindow(TemplateBaseClass):
     def periodic_hardware_check(self):
         """Every ~10 s: set the fans from the temperatures, and re-center the LVDS capture phase of boards whose
         temperature has drifted since they were calibrated (the eye moves with temperature)."""
+        if self.firmware_operation_in_progress: return
         self.controller.update_fan()
         autocalibrating = getattr(self, 'autocalib_collector', None) is not None or any(self.state.triggerautocalibration)
         if not autocalibrating:

@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from usbs import *
 from board import *
 from pyqtgraph.Qt import QtCore
-from utils import find_longest_zero_stretch, oldbytes
+from utils import find_longest_zero_stretch, oldbytes, get_pwd
 from usbs import version
 from spi import spicommand, set_spi_mode
 
@@ -23,6 +23,8 @@ class HardwareController:
         self.num_board = len(usbs)
         self.signals = HardwareControllerSignals()
         self.use_external_clock = [False] * self.num_board
+        # Boards set up completely (see setup_connection): only those may have their firmware replaced at startup
+        self.setup_complete = [False] * self.num_board
         # Thread pool for parallel board operations - use enough threads for all boards
         self.executor = ThreadPoolExecutor(max_workers=max(4, self.num_board * 2))
         self.got_exception = False
@@ -53,11 +55,16 @@ class HardwareController:
 
     def setup_connection(self, board_idx, usb):
         print(f"Setting up board {board_idx}")
+        self.setup_complete[board_idx] = False
         ver = version(usb, False)
         self.state.firmwareversion[board_idx] = ver
-        if self.state.softwareversion < ver < 1000000: # don't worry about dummy firmware versions, but do fail if the real board firmware is newer than this software
-            print("Error - this board has newer firmware than this software!")
-            return False
+        if self.state.firmware_in_software < ver < 1000000: # (dummy boards have versions from 1000000 up)
+            # Set it up all the same: MainWindow then offers to install this software's firmware on it (or to get the
+            # newer software), and writing a board's flash is only safe once the board is set up completely. (On a
+            # board whose setup had stopped early, before its clocks were set up, the write hung partway, and the
+            # board could no longer start.)
+            print(f"Warning - this board has newer firmware ({ver}) than this software works with "
+                  f"({self.state.firmware_in_software})!")
         if ver < max(self.state.firmwareversion):
             print("Warning - this board has older firmware than another being used:",max(self.state.firmwareversion))
         if ver > min(self.state.firmwareversion) > -1:
@@ -65,9 +72,11 @@ class HardwareController:
         if 32 <= ver < 1000000:
             ver_minor = version_minor(usb, False)
             self.state.firmwareversion_minor[board_idx] = ver_minor
-        if not self.adfreset(board_idx):
+        adf_ok = self.adfreset(board_idx)
+        if not adf_ok:
             if not self.state.using_usb3: return False
-        if not setupboard(usb, self.state.dopattern, self.state.dotwochannel[board_idx], self.state.dooverrange, self.state.basevoltage == 200):
+        board_ok = setupboard(usb, self.state.dopattern, self.state.dotwochannel[board_idx], self.state.dooverrange, self.state.basevoltage == 200)
+        if not board_ok:
             if not self.state.using_usb3: return False
         for c in range(self.state.num_chan_per_board):
             setchanacdc(usb, c, False, self.state.dooversample[board_idx])
@@ -109,6 +118,7 @@ class HardwareController:
             return False  # Indicate that this board's setup failed
         # --- END OF HEALTH CHECK ---
 
+        self.setup_complete[board_idx] = adf_ok and board_ok  # (with --usb3 their failures don't fail the setup)
         return True
 
     def adfreset(self, board_idx):
@@ -855,27 +865,56 @@ class HardwareController:
 
     def update_firmware(self, board_idx, verify_only=False, progress_callback=None):
         print(f"Starting firmware update on board {board_idx}...")
-        firmwarepath = "../adc board firmware/output_files/coincidence_auto.rpd"
-        if not os.path.exists(firmwarepath):
-            firmwarepath = "../../../adc board firmware/output_files/coincidence_auto.rpd"
-            if not os.path.exists(firmwarepath):
-                print("coincidence_auto.rpd was not found!")
-                return False, "Firmware file not found."
+        # Next to the software directory (in the repository, and in the release zips next to (OS)_HaasoscopeProQt), found
+        # from the application's directory, so it doesn't matter where it was started from; then the old guesses relative
+        # to the current directory.
+        firmware = os.path.join("adc board firmware", "output_files", "coincidence_auto.rpd")
+        candidates = [os.path.join(get_pwd(), "..", firmware), os.path.join("..", firmware),
+                      os.path.join("..", "..", "..", firmware)]
+        firmwarepath = next((path for path in candidates if os.path.exists(path)), None)
+        if firmwarepath is None:
+            print(f"coincidence_auto.rpd was not found! Looked in: {', '.join(os.path.abspath(p) for p in candidates)}")
+            return False, "Firmware file not found."
 
         starttime = time.time()
+        usb = self.usbs[board_idx]
 
         # disable clkout on all boards
         for i in reversed(range(self.num_board)): clkout_ena(self.usbs[i], i, False)
         time.sleep(.1)
+        try:
+            return self._write_and_verify_firmware(usb, firmwarepath, verify_only, starttime, progress_callback)
+        except FlashError as e:
+            print(f"Firmware {'verification' if verify_only else 'update'} failed: {e}")
+            answering = flash_resync(usb)
+            if progress_callback:
+                progress_callback("Failed!", 100, 100)
+            if verify_only:
+                return False, f"Verification failed: {e}."
+            if not answering:
+                return False, (f"Firmware update failed: {e}, and the board no longer answers. Its flash memory is "
+                               f"only partly written, so the board can't start after it is powered off.")
+            return False, (f"Firmware update failed: {e}. The board still runs its old firmware, but its flash memory "
+                           f"is only partly written: try the update again now, before powering the board off.")
+        finally:
+            # reenable clkout for all but the last board
+            for i in range(self.num_board): clkout_ena(self.usbs[i], i, i<(self.num_board-1) )
 
+    FLASH_ERASE_TIMEOUT = 60  # seconds (a bulk erase takes about 5 s)
+
+    def _write_and_verify_firmware(self, usb, firmwarepath, verify_only, starttime, progress_callback):
+        """Erases and writes the firmware (unless verify_only), then reads it back. Returns (success, message); raises
+        FlashError if the board doesn't confirm a step."""
         if not verify_only:
             if progress_callback:
                 progress_callback("Erasing flash...", 0, 100)
             print("Erasing flash...")
-            flash_erase(self.usbs[board_idx])
+            flash_erase(usb)
             # Poll flash_busy and update progress
             busy_count = 0
-            while flash_busy(self.usbs[board_idx], doprint=False) > 0:
+            while flash_busy(usb, doprint=False) > 0:
+                if time.time() - starttime > self.FLASH_ERASE_TIMEOUT:
+                    raise FlashError(f"the flash was still busy erasing after {self.FLASH_ERASE_TIMEOUT} s")
                 time.sleep(.1)
                 busy_count += 1
                 if progress_callback and busy_count % 5 == 0:  # Update every 0.5 seconds
@@ -895,12 +934,11 @@ class HardwareController:
                     percent = int(100 * current / total)
                     progress_callback(f"Writing firmware... ({current}/{total} bytes)", percent, 100)
 
-            writtenbytes = flash_writeall_from_file(self.usbs[board_idx], firmwarepath,
-                                                    do_write=True, progress_callback=write_progress)
+            writtenbytes = flash_writeall_from_file(usb, firmwarepath, do_write=True, progress_callback=write_progress)
             print(f"Write took {time.time() - starttime:.3f} seconds total.")
         else:
             # For verify-only, just read the file
-            writtenbytes = flash_writeall_from_file(self.usbs[board_idx], firmwarepath, do_write=False)
+            writtenbytes = flash_writeall_from_file(usb, firmwarepath, do_write=False)
 
         # Verifying with progress
         if progress_callback:
@@ -912,10 +950,7 @@ class HardwareController:
                 percent = int(100 * current / total)
                 progress_callback(f"Verifying... (block {current}/{total})", percent, 100)
 
-        readbytes = flash_readall(self.usbs[board_idx], progress_callback=verify_progress)
-
-        # reanable clkout for all but the last board
-        for i in range(self.num_board): clkout_ena(self.usbs[i], i, i<(self.num_board-1) )
+        readbytes = flash_readall(usb, progress_callback=verify_progress)
 
         if writtenbytes == readbytes:
             print("Verified!")
@@ -924,13 +959,13 @@ class HardwareController:
             if verify_only:
                 return True, f"Verified! Update took {time.time() - starttime:.3f}s."
             else:
-                reload_firmware(self.usbs[board_idx])
+                reload_firmware(usb)
                 return True, f"Verified! Update took {time.time() - starttime:.3f}s. Restart software."
         else:
-            print("Verification failed!")
-            if progress_callback:
-                progress_callback("Verification failed!", 100, 100)
-            return False, "Verification failed!"
+            first = next((i for i, (w, r) in enumerate(zip(writtenbytes, readbytes)) if w != r),
+                         min(len(writtenbytes), len(readbytes)))
+            raise FlashError(f"the flash differs from the firmware file from byte {first} on"
+                             + (f" (read {len(readbytes)} of {len(writtenbytes)} bytes)" if len(readbytes) != len(writtenbytes) else ""))
 
     def force_split(self, board_idx, is_split):
         """Directly commands the clock splitter state."""
